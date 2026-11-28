@@ -1,0 +1,24 @@
+{
+  "Title": "Hedgehog Engine",
+  "Type": "addon",
+  "Org": "local",
+  "OrgTitle": null,
+  "Ident": "hedgehogengine",
+  "Schema": 1,
+  "IncludeSourceFiles": false,
+  "Resources": null,
+  "PublishUsedAssetsOnly": false,
+  "PackageReferences": [],
+  "EditorReferences": null,
+  "Mounts": [
+    "sonicgenerations"
+  ],
+  "IsStandaloneOnly": false,
+  "AI": {
+    "EnableMcpCommunication": true
+  },
+  "Metadata": {
+    "ParentPackage": "facepunch.sandbox",
+    "StartupScene": "scenes/sandbox.scene"
+  }
+}

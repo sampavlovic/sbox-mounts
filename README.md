@@ -29,6 +29,7 @@ See the full [Mount API docs](https://sbox.game/dev/doc/game-mounts/) to learn m
 | [Overgrowth](https://store.steampowered.com/app/25000) | `overgrowth` | Phoenix | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | [Ricochet](https://store.steampowered.com/app/60) | `ricochet` | GoldSrc | ✅ | ❌ | ❌ | ✅ | ✅ | ✅ | ✅ |
 | [Sven Co-op](https://store.steampowered.com/app/225840) | `svencoop` | GoldSrc | ✅ | ❌ | ❌ | ✅ | ✅ | ✅ | ✅ |
+| [Sonic Generations](https://store.steampowered.com/app/71340) | `sonicgenerations` | Hedgehog Engine | ✅ | ✅ | ❌ | ✅ | ✅ | ⚠️ | ✅ |
 | [Team Fortress Classic](https://store.steampowered.com/app/20) | `tfc` | GoldSrc | ✅ | ❌ | ❌ | ✅ | ✅ | ✅ | ✅ |
 | [Team Fortress 2](https://store.steampowered.com/app/440) | `tf2` | Source | ✅ | ❌ | ❌ | ✅ | ✅ | ✅ | ✅ |
 | [Serious Sam HD: The First Encounter](https://store.steampowered.com/app/41050) | `ss_hd_tfe` | Serious Engine 3 | ✅ | ❌ | ❌ | ✅ | ❌ | ✅ | ✅ |
