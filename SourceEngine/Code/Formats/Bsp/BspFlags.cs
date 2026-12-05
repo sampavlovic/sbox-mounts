@@ -18,9 +18,21 @@ internal static class BspWorldLightFlags
 internal static class BspContents
 {
 	public const int Solid = 0x1;
+	public const int Window = 0x2;
+	public const int Grate = 0x8;
+	public const int Slime = 0x10;
+	public const int Water = 0x20;
 	public const int Opaque = 0x80;
+	public const int PhysicsClip = 0x200;
 	public const int Moveable = 0x4000;
+	public const int PlayerClip = 0x10000;
+	public const int NpcClip = 0x20000;
+	public const int BulletClip = 0x400000;
+	public const int Monster = 0x02000000;
+	public const int Debris = 0x04000000;
 	public const int Ladder = 0x20000000;
+	public const int Hitbox = 0x40000000;
+	public const int FluidMask = Slime | Water;
 	public const int OpaqueMask = Solid | Opaque | Moveable;
 }
 

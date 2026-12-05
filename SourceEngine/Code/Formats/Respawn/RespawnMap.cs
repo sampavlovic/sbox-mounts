@@ -35,7 +35,21 @@ internal sealed class RespawnBsp
 		BinaryPrimitives.ReadInt32LittleEndian( _bsp.AsSpan( 16 + lump * 16 ) ),
 		BinaryPrimitives.ReadInt32LittleEndian( _bsp.AsSpan( 20 + lump * 16 ) ) );
 
-	public byte[] Lump( int lump )
+	public byte[] Lump( int lump ) => ReadLump( lump, strict: false );
+
+	internal IReadOnlyDictionary<uint, RespawnWorldCollision.Group> ReadWorldCollision()
+	{
+		try
+		{
+			return RespawnWorldCollision.Read( id => ReadLump( id, strict: true ) );
+		}
+		catch ( InvalidDataException e )
+		{
+			throw new InvalidDataException( $"{_path}: invalid world CM: {e.Message}", e );
+		}
+	}
+
+	private byte[] ReadLump( int lump, bool strict )
 	{
 		if ( _mount.TryOpenContentFile( $"{_path}.{lump:x4}.bsp_lump", out var stream ) )
 		{
@@ -47,7 +61,13 @@ internal sealed class RespawnBsp
 			}
 		}
 		var (offset, length) = LumpRange( lump );
-		return length <= 0 || offset < 0 || (long)offset + length > _bsp.Length ? [] : _bsp.AsSpan( offset, length ).ToArray();
+		if ( length == 0 ) return [];
+		if ( length < 0 || offset < 0 || (long)offset + length > _bsp.Length )
+		{
+			if ( strict ) throw new InvalidDataException( $"Lump 0x{lump:X2} exceeds the BSP bounds." );
+			return [];
+		}
+		return _bsp.AsSpan( offset, length ).ToArray();
 	}
 
 	public T[] Lump<T>( int lump ) where T : unmanaged
@@ -347,6 +367,7 @@ internal sealed partial class RespawnMapLoader( string path, bool skybox = false
 	protected override void BuildScene()
 	{
 		_models.Clear();
+		_worldPhysics.Clear();
 		var timer = System.Diagnostics.Stopwatch.StartNew();
 		var (pakLoads, pakSeconds) = (RespawnAssets.PakLoads, RespawnAssets.PakSeconds);
 		var bsp = new RespawnBsp( Mount, path );
@@ -358,6 +379,12 @@ internal sealed partial class RespawnMapLoader( string path, bool skybox = false
 		// The map leaves out the sky room, the skybox keeps only it.
 		bool Keep( Vector3 position ) => skybox == (sky is { } room && room.Bounds.Contains( position ));
 
+		// The skybox is a separate scaled scene, not a second instance of world CM.
+		var worldCollision = skybox ? null : bsp.ReadWorldCollision();
+		var useRenderMeshCollision = worldCollision is null;
+		if ( !skybox && useRenderMeshCollision )
+			Log.Warning( $"{path}: no world CM; using render mesh collision for model 0." );
+
 		var world = new GameObject( true, skybox ? "3d skybox content" : "worldspawn" );
 		if ( skybox )
 			world.Tags.Add( "skybox" );
@@ -365,15 +392,18 @@ internal sealed partial class RespawnMapLoader( string path, bool skybox = false
 		var skyColor = SkyColor( worldLights );
 		// The world lights as the shaders' records, for the lightmaps' real-time lights and the props' probe lights.
 		var lightData = worldLights.Length > 0 ? CreateWorldLightTexture( worldLights ) : null;
-		var models = BuildModels( bsp, skyColor, worldLights, lightData, mesh => mesh < meshBoxes.Length && Keep( meshBoxes[mesh].Center ) );
+		var models = BuildModels( bsp, skyColor, worldLights, lightData, useRenderMeshCollision, mesh => mesh < meshBoxes.Length && Keep( meshBoxes[mesh].Center ) );
 		var worldSeconds = timer.Elapsed.TotalSeconds;
 		if ( models.Length > 0 && models[0] is { } worldModel )
 		{
 			var geometry = new GameObject( true, "world" ) { Parent = world, IsStatic = true };
 			geometry.Tags.Add( "world" );
 			geometry.AddComponent<ModelRenderer>().Model = worldModel;
-			geometry.AddComponent<ModelCollider>().Model = worldModel;
+			if ( useRenderMeshCollision )
+				geometry.AddComponent<ModelCollider>().Model = worldModel;
 		}
+		if ( worldCollision is not null )
+			BuildWorldCollision( bsp, world, worldCollision );
 
 		BuildStaticProps( bsp, world, Keep );
 		var propSeconds = timer.Elapsed.TotalSeconds - worldSeconds;
@@ -410,7 +440,7 @@ internal sealed partial class RespawnMapLoader( string path, bool skybox = false
 	};
 
 	/// <summary>Every BSP model; meshes grouped by material, tool textures left out.</summary>
-	private Model[] BuildModels( RespawnBsp bsp, Vector3 skyColor, RespawnBsp.WorldLight[] worldLights, Texture worldLightData, Func<int, bool> includeMesh )
+	private Model[] BuildModels( RespawnBsp bsp, Vector3 skyColor, RespawnBsp.WorldLight[] worldLights, Texture worldLightData, bool worldRenderMeshCollision, Func<int, bool> includeMesh )
 	{
 		var realTime = bsp.RealTimeLightPages();
 		var lightTable = bsp.RealTimeLightTable();
@@ -438,6 +468,7 @@ internal sealed partial class RespawnMapLoader( string path, bool skybox = false
 		foreach ( var (modelIndex, model) in bsp.Lump<RespawnBsp.ModelEntry>( RespawnBsp.Models ).Index() )
 		{
 			var groups = new Dictionary<(string Name, int Lightmap), (List<Vertex> Vertices, List<int> Indices, Dictionary<long, int> Map)>();
+			var buildCollision = modelIndex != 0 || worldRenderMeshCollision;
 			var collision = (Positions: new List<Vector3>(), Indices: new List<int>());
 			for ( var m = model.FirstMesh; m < model.FirstMesh + model.MeshCount && m < meshes.Length; m++ )
 			{
@@ -508,13 +539,14 @@ internal sealed partial class RespawnMapLoader( string path, bool skybox = false
 				renderMesh.Bounds = bounds;
 				builder.AddMesh( renderMesh );
 
+				if ( !buildCollision ) continue;
 				var start = collision.Positions.Count;
 				foreach ( var vertex in vertices )
 					collision.Positions.Add( vertex.Position );
 				foreach ( var index in group.Indices )
 					collision.Indices.Add( start + index );
 			}
-			builder.AddCollisionMesh( collision.Positions, collision.Indices );
+			if ( buildCollision ) builder.AddCollisionMesh( collision.Positions, collision.Indices );
 			var created = builder.Create();
 			_models.Add( created );
 			result.Add( created );

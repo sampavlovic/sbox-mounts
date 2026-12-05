@@ -176,6 +176,7 @@ internal sealed partial class RespawnAssets
 		public readonly Dictionary<ulong, byte[]> MaterialHeaders = [];
 		public readonly Dictionary<ulong, ulong[]> MaterialTextures = [];
 		public readonly Dictionary<ulong, byte[]> MaterialConstants = [];
+		public readonly Dictionary<ulong, string> MaterialSurfaceProps = [];
 		public readonly Dictionary<ulong, string> ShaderSetNames = [];
 		public readonly Dictionary<ulong, (byte[] Header, string Name, byte[] Mips)> Textures = [];
 		public readonly Dictionary<string, UiImage> UiImages = new( StringComparer.OrdinalIgnoreCase );
@@ -184,8 +185,18 @@ internal sealed partial class RespawnAssets
 	}
 
 	private const int MaterialHeaderSize = 0xD0;
+	private const int MaterialVersion = 12;
+	private const int MaterialSurfacePropOffset = 0x20;
 	/// <summary>The size of the game shaders' CBufUberStatic, the per-material constants.</summary>
 	private const int UberStaticSize = 0xE0;
+
+	/// <summary>Primary surfaceprop of a material from its winning RPak, without creating a GPU material.</summary>
+	public string GetMaterialSurfaceProp( string name )
+	{
+		if ( !TryFindMaterial( name, out var guid ) )
+			return null;
+		return Extract( _assets[guid].Pak ).MaterialSurfaceProps.GetValueOrDefault( guid );
+	}
 
 	/// <summary>A material's CBufUberStatic bytes, or null.</summary>
 	public byte[] GetMaterialConstants( ulong guid ) => Extract( _assets[guid].Pak ).MaterialConstants?.GetValueOrDefault( guid );
@@ -217,6 +228,10 @@ internal sealed partial class RespawnAssets
 				if ( asset.Type == Matl )
 				{
 					data.MaterialHeaders[asset.Guid] = pak.Read( asset.Header, MaterialHeaderSize ).ToArray();
+					if ( asset.Version == MaterialVersion
+						&& pak.TryReadPointer( asset.Header, MaterialSurfacePropOffset, out var surfacePropPtr )
+						&& pak.ReadString( surfacePropPtr ) is { Length: > 0 } surfaceProp )
+						data.MaterialSurfaceProps[asset.Guid] = surfaceProp;
 					// The header points to the texture GUIDs at 0x98 and to a second list at 0xA0 that follows them, which bounds the first.
 					var handles = pak.ReadPointer( asset.Header, 0x98 );
 					var streaming = pak.ReadPointer( asset.Header, 0xA0 );
