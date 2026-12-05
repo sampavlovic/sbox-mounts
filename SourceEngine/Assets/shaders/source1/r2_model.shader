@@ -98,6 +98,9 @@ Texture2D g_tCavity < Channel( RGBA, Box( Cavity ), Linear ); OutputFormat( DXT5
 CreateInputTexture2D( Emissive, Srgb, 8, "None", "_ilm", ",0/,0/0", Default4( 0.0, 0.0, 0.0, 1.0 ) );
 Texture2D g_tEmissive < Channel( RGBA, Box( Emissive ), Srgb ); OutputFormat( DXT5 ); SrgbRead( true ); >;
 
+CreateInputTexture2D( EmissiveMultiply, Srgb, 8, "None", "_ilm2", ",0/,0/0", Default4( 1.0, 1.0, 1.0, 1.0 ) );
+Texture2D g_tEmissiveMultiply < Channel( RGBA, Box( EmissiveMultiply ), Srgb ); OutputFormat( DXT5 ); SrgbRead( true ); >;
+
 CreateInputTexture2D( Opacity, Linear, 8, "None", "_opa", ",0/,0/0", Default4( 1.0, 1.0, 1.0, 1.0 ) );
 Texture2D g_tOpacity < Channel( RGBA, Box( Opacity ), Linear ); OutputFormat( DXT5 ); SrgbRead( false ); >;
 
@@ -248,24 +251,55 @@ float4 g_vR2AlphaEdgeFade < Default4( 0.0, 1.0, 1.0, 0.0 ); >;     // exponent, 
 float3 g_vR2AlphaDistanceFade < Default3( 0.0, 1.0, 0.0 ); >;      // scale, bias, enabled
 float4 g_vR2UvRotScale < Default4( 1.0, 0.0, 0.0, 1.0 ); >;        // c_uv1RotScaleX, c_uv1RotScaleY
 float3 g_vR2UvTranslate < Default3( 0.0, 0.0, 0.0 ); >;            // c_uv1Translate, 1 when it's a scroll rate
+float4 g_vR2Uv2RotScale < Default4( 1.0, 0.0, 0.0, 1.0 ); >;       // c_uv2RotScaleX, c_uv2RotScaleY
+float3 g_vR2Uv2Translate < Default3( 0.0, 0.0, 0.0 ); >;           // c_uv2Translate, 1 when it's a scroll rate
+float4 g_vR2Uv3RotScale < Default4( 1.0, 0.0, 0.0, 1.0 ); >;       // c_uv3RotScaleX, c_uv3RotScaleY
+float3 g_vR2Uv3Translate < Default3( 0.0, 0.0, 0.0 ); >;           // c_uv3Translate, 1 when it's a scroll rate
+float4 g_vR2SurfaceUvChannels < Default4( -1.0, -1.0, -1.0, -1.0 ); >; // color, normal, gloss, specular
+float4 g_vR2AuxUvChannels < Default4( -1.0, -1.0, -1.0, -1.0 ); >;     // occlusion, cavity, emissive, opacity
+float g_flR2EmissiveMultiplyUvChannel < Default( -1.0 ); >;
+
+float2 R2TransformUv( float2 meshUv, float4 rotScale, float3 translate )
+{
+	return float2( dot( meshUv, rotScale.xy ), dot( meshUv, rotScale.zw ) )
+		+ translate.xy * ( translate.z > 0.5 ? g_flTime : 1.0 );
+}
+
+float2 R2SampleUv( float2 meshUv, float2 fallbackUv, float channel )
+{
+	if ( channel < -0.5 )
+		return fallbackUv;
+	if ( channel < 0.5 )
+		return meshUv;
+	if ( channel < 1.5 )
+		return R2TransformUv( meshUv, g_vR2UvRotScale, g_vR2UvTranslate );
+	if ( channel < 2.5 )
+		return R2TransformUv( meshUv, g_vR2Uv2RotScale, g_vR2Uv2Translate );
+	return R2TransformUv( meshUv, g_vR2Uv3RotScale, g_vR2Uv3Translate );
+}
 
 [shader( "pixel" )] float4 MainPs( PixelInput i ) : SV_Target0
 {
 	if ( g_flR2Hidden > 0.5 )
 		discard;
 
-	// The material's UV transform, scrolling with time for "Uv1at" shaders; the emissive texture keeps the mesh's UVs.
+	// Per-texture UV selectors (UV<n><digits> in the shader set name): UV0 is the mesh UV, UV1..3 are independent transforms.
 	float2 meshUv = i.vTextureCoords.xy;
-	float2 uv = float2( dot( meshUv, g_vR2UvRotScale.xy ), dot( meshUv, g_vR2UvRotScale.zw ) )
-		+ g_vR2UvTranslate.xy * ( g_vR2UvTranslate.z > 0.5 ? g_flTime : 1.0 );
-	float4 color = Tex2DS( g_tColor, g_sSampler, uv );
+	float2 uv = R2TransformUv( meshUv, g_vR2UvRotScale, g_vR2UvTranslate );
+	float2 colorUv = R2SampleUv( meshUv, uv, g_vR2SurfaceUvChannels.x );
+	float4 color = Tex2DS( g_tColor, g_sSampler, colorUv );
 	color.rgb *= g_vR2AlbedoTint.rgb;
-	float2 xy = Tex2DS( g_tNormal, g_sSampler, uv ).rg * 2.0 - 1.0;
-	float gloss = Tex2DS( g_tGloss, g_sSampler, uv ).r;
-	float3 specular = Tex2DS( g_tSpecular, g_sSampler, uv ).rgb;
-	float occlusion = Tex2DS( g_tOcclusion, g_sSampler, uv ).r * Tex2DS( g_tCavity, g_sSampler, uv ).r;
-	float3 emissive = Tex2DS( g_tEmissive, g_sSampler, meshUv ).rgb * g_vR2EmissiveTint.rgb;
-	float opacity = ( g_flUseColorAlpha > 0.5 ? color.a : 1.0 ) * Tex2DS( g_tOpacity, g_sSampler, uv ).r * g_vR2AlbedoTint.a;
+	float2 xy = Tex2DS( g_tNormal, g_sSampler, R2SampleUv( meshUv, uv, g_vR2SurfaceUvChannels.y ) ).rg * 2.0 - 1.0;
+	float gloss = Tex2DS( g_tGloss, g_sSampler, R2SampleUv( meshUv, uv, g_vR2SurfaceUvChannels.z ) ).r;
+	float3 specular = Tex2DS( g_tSpecular, g_sSampler, R2SampleUv( meshUv, uv, g_vR2SurfaceUvChannels.w ) ).rgb;
+	float occlusion = Tex2DS( g_tOcclusion, g_sSampler, R2SampleUv( meshUv, uv, g_vR2AuxUvChannels.x ) ).r
+		* Tex2DS( g_tCavity, g_sSampler, R2SampleUv( meshUv, uv, g_vR2AuxUvChannels.y ) ).r;
+	float3 emissive = Tex2DS( g_tEmissive, g_sSampler, R2SampleUv( meshUv, meshUv, g_vR2AuxUvChannels.z ) ).rgb
+		* Tex2DS( g_tEmissiveMultiply, g_sSampler, R2SampleUv( meshUv, meshUv, g_flR2EmissiveMultiplyUvChannel ) ).rgb
+		* g_vR2EmissiveTint.rgb;
+	float opacity = ( g_flUseColorAlpha > 0.5 ? color.a : 1.0 )
+		* Tex2DS( g_tOpacity, g_sSampler, R2SampleUv( meshUv, uv, g_vR2AuxUvChannels.w ) ).r
+		* g_vR2AlbedoTint.a;
 
 	// The uber shaders' alpha fades: by how edge-on the surface is seen, and by distance from the camera.
 	float3 positionWs = i.vPositionWithOffsetWs.xyz;
@@ -325,7 +359,7 @@ float3 g_vR2UvTranslate < Default3( 0.0, 0.0, 0.0 ); >;            // c_uv1Trans
 	#endif
 	m.Opacity = opacity;
 	m.Transmission = 0;
-	m.TextureCoords = uv;
+	m.TextureCoords = colorUv;
 
 	#if S_LIGHTMAP
 		// The baked lighting replaces the engine's ambient term; the sun stays a dynamic light.
