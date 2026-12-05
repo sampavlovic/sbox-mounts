@@ -78,7 +78,7 @@ internal sealed class BspProbeTextures( string resourcePrefix ) : IDisposable
 	private Texture CreateTexture( int width, int height, int depth, ImageFormat format, byte[] data )
 	{
 		var texture = Texture.CreateVolume( width, height, depth, format )
-			.WithName( $"{resourcePrefix}/probes/atlas_{textures.Count}" ).WithStaticUsage().WithData( data ).Finish();
+			.WithName( $"{resourcePrefix}/probes/atlas_{textures.Count}.vtex" ).WithStaticUsage().WithData( data ).Finish();
 		if ( texture is null || !texture.IsValid || texture.IsError )
 			throw new InvalidOperationException( $"{resourcePrefix}: could not create {width}x{height}x{depth} {format} probe atlas." );
 
