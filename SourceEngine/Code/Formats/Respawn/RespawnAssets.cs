@@ -39,9 +39,12 @@ internal sealed partial class RespawnAssets
 	public int AssetCount => _assets.Count;
 	public IReadOnlyList<string> Paks => _paks;
 
+	public RespawnAssets( BaseFileSystem fileSystem, string gameDirectory ) : this( fileSystem, gameDirectory, [] ) { }
+
 	/// <param name="fileSystem">The installation.</param>
 	/// <param name="gameDirectory">The "r2" folder in it.</param>
-	public RespawnAssets( BaseFileSystem fileSystem, string gameDirectory )
+	/// <param name="modRoots">Enabled Northstar mod directories relative to the installation, highest priority first.</param>
+	public RespawnAssets( BaseFileSystem fileSystem, string gameDirectory, IReadOnlyList<string> modRoots )
 	{
 		_fileSystem = fileSystem;
 		_gameDirectory = gameDirectory;
@@ -69,6 +72,7 @@ internal sealed partial class RespawnAssets
 			.Select( f => f.Value.Path ) );
 
 		var indexed = ReadIndexCache() ?? BuildIndex();
+		IndexModPaks( modRoots );
 		for ( var i = 0; i < indexed.Length; i++ )
 			foreach ( var asset in indexed[i] )
 				_assets.TryAdd( asset.Guid, (i, asset) );
@@ -208,9 +212,10 @@ internal sealed partial class RespawnAssets
 
 	private PakData Load( int index )
 	{
+		try
 		{
 			var timer = System.Diagnostics.Stopwatch.StartNew();
-			var pak = new RPakFile( _fileSystem, _paks[index] );
+			var pak = new RPakFile( _fileSystem, PakPath( index ) );
 			var data = new PakData { StarPaks = pak.StarPaks };
 			foreach ( var asset in pak.Assets )
 			{
@@ -245,6 +250,8 @@ internal sealed partial class RespawnAssets
 					var mips = PermanentMipBytes( header ) is var size and > 0 ? pak.Read( asset.Cpu, size ).ToArray() : [];
 					data.Textures[asset.Guid] = (header, name, mips);
 				}
+				else if ( index >= _paks.Count )
+					continue; // Mod overlays supply material and texture data, not UI or font providers.
 				else if ( asset.Type == Uimg )
 					ReadUiImages( pak, asset, data.UiImages );
 				else if ( asset.Type == Ui )
@@ -258,6 +265,10 @@ internal sealed partial class RespawnAssets
 				PakSeconds += timer.Elapsed.TotalSeconds;
 			}
 			return data;
+		}
+		catch ( Exception e ) when ( index >= _paks.Count && IsPakReadError( e ) )
+		{
+			throw new InvalidDataException( $"{PakPath( index )}: could not extract Northstar RPak: {e.Message}", e );
 		}
 	}
 
@@ -521,9 +532,11 @@ internal sealed partial class RespawnAssets
 		if ( streamed + optional > 0 )
 		{
 			starpak = asset.StarpakIndex >= 0 && asset.StarpakIndex < pak.StarPaks.Length
-				? $"{_gameDirectory}/{pak.StarPaks[asset.StarpakIndex]}" : null;
+				? StarPakPath( entry.Pak, pak.StarPaks[asset.StarpakIndex] ) : null;
 			if ( starpak is null || !_fileSystem.FileExists( starpak ) || optional > 0 )
 			{
+				if ( entry.Pak >= _paks.Count )
+					Log.Warning( $"{PakPath( entry.Pak )}: texture {guid:X16} uses permanent mips only (StarPak '{starpak}', index {asset.StarpakIndex}, optional mips {optional})." );
 				first = streamed + optional;
 				starpak = null;
 			}
