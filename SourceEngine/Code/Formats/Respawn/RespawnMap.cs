@@ -349,56 +349,68 @@ internal sealed partial class RespawnMapLoader( string path, bool skybox = false
 		_models.Clear();
 		var timer = System.Diagnostics.Stopwatch.StartNew();
 		var (pakLoads, pakSeconds) = (RespawnAssets.PakLoads, RespawnAssets.PakSeconds);
-		var bsp = new RespawnBsp( Mount, path );
-		var entities = bsp.EntityText().SelectMany( RespawnBsp.ParseEntities ).ToList();
-		var meshBoxes = bsp.MeshBoxes();
-		var sky = FindSkyRoom( entities, meshBoxes, bsp.Lump<RespawnBsp.MeshEntry>( RespawnBsp.Meshes ) );
-		if ( skybox && sky is null )
-			return;
-		// The map leaves out the sky room, the skybox keeps only it.
-		bool Keep( Vector3 position ) => skybox == (sky is { } room && room.Bounds.Contains( position ));
+		try
+		{
+			var bsp = new RespawnBsp( Mount, path );
+			var entities = bsp.EntityText().SelectMany( RespawnBsp.ParseEntities ).ToList();
+			var meshBoxes = bsp.MeshBoxes();
+			var sky = FindSkyRoom( entities, meshBoxes, bsp.Lump<RespawnBsp.MeshEntry>( RespawnBsp.Meshes ) );
+			if ( skybox && sky is null )
+				return;
+			// The map leaves out the sky room, the skybox keeps only it.
+			bool Keep( Vector3 position ) => skybox == (sky is { } room && room.Bounds.Contains( position ));
 
-		var world = new GameObject( true, skybox ? "3d skybox content" : "worldspawn" );
-		if ( skybox )
-			world.Tags.Add( "skybox" );
-		var worldLights = bsp.WorldLights();
-		var skyColor = SkyColor( worldLights );
-		// The world lights as the shaders' records, for the lightmaps' real-time lights and the props' probe lights.
-		var lightData = worldLights.Length > 0 ? CreateWorldLightTexture( worldLights ) : null;
-		var models = BuildModels( bsp, skyColor, worldLights, lightData, mesh => mesh < meshBoxes.Length && Keep( meshBoxes[mesh].Center ) );
-		var worldSeconds = timer.Elapsed.TotalSeconds;
-		if ( models.Length > 0 && models[0] is { } worldModel )
-		{
-			var geometry = new GameObject( true, "world" ) { Parent = world, IsStatic = true };
-			geometry.Tags.Add( "world" );
-			geometry.AddComponent<ModelRenderer>().Model = worldModel;
-			geometry.AddComponent<ModelCollider>().Model = worldModel;
-		}
-
-		BuildStaticProps( bsp, world, Keep );
-		var propSeconds = timer.Elapsed.TotalSeconds - worldSeconds;
-		BuildEntities( entities, models, world, Keep );
-		if ( !skybox )
-		{
-			BuildLightProbeVolumes( bsp, world, skyColor, worldLights, Keep );
-			BuildEnvironmentMaps( entities, world );
-			BuildFog( entities, world );
-		}
-		if ( !skybox && sky is { } skyRoom )
-		{
-			var skyboxPath = $"mount://{Host.Ident}/{path}_skybox.scene";
-			var go = new GameObject( true, "3d skybox" )
+			var world = new GameObject( true, skybox ? "3d skybox content" : "worldspawn" );
+			if ( skybox )
+				world.Tags.Add( "skybox" );
+			var worldLights = bsp.WorldLights();
+			var skyColor = SkyColor( worldLights );
+			// The world lights as the shaders' records, for the lightmaps' real-time lights and the props' probe lights.
+			var lightData = worldLights.Length > 0 ? CreateWorldLightTexture( worldLights ) : null;
+			var models = BuildModels( bsp, skyColor, worldLights, lightData, mesh => mesh < meshBoxes.Length && Keep( meshBoxes[mesh].Center ) );
+			var worldSeconds = timer.Elapsed.TotalSeconds;
+			if ( models.Length > 0 && models[0] is { } worldModel )
 			{
-				Parent = world,
-				LocalPosition = -skyRoom.Origin * skyRoom.Scale,
-				LocalScale = new Vector3( skyRoom.Scale )
-			};
-			var component = go.AddComponent<Skybox3D>( false );
-			component.SkyboxScene = SceneFile.Load( skyboxPath ) ?? throw new InvalidOperationException( $"{path}: could not load skybox scene '{skyboxPath}'." );
-			component.Enabled = true;
+				var geometry = new GameObject( true, "world" ) { Parent = world, IsStatic = true };
+				geometry.Tags.Add( "world" );
+				geometry.AddComponent<ModelRenderer>().Model = worldModel;
+				geometry.AddComponent<ModelCollider>().Model = worldModel;
+			}
+			if ( !skybox )
+			{
+				BuildLightProbeVolumes( bsp, world, skyColor, worldLights, Keep );
+				BuildEnvironmentMaps( entities, world );
+			}
+			var staticProps = bsp.StaticProps();
+			// Release the raw BSP buffer before loading static prop models, RPaks and the 3D skybox scene.
+			bsp = null;
+
+			BuildStaticProps( staticProps, world, Keep );
+			var propSeconds = timer.Elapsed.TotalSeconds - worldSeconds;
+			BuildEntities( entities, models, world, Keep );
+			if ( !skybox )
+				BuildFog( entities, world );
+			if ( !skybox && sky is { } skyRoom )
+			{
+				var skyboxPath = $"mount://{Host.Ident}/{path}_skybox.scene";
+				var go = new GameObject( true, "3d skybox" )
+				{
+					Parent = world,
+					LocalPosition = -skyRoom.Origin * skyRoom.Scale,
+					LocalScale = new Vector3( skyRoom.Scale )
+				};
+				var component = go.AddComponent<Skybox3D>( false );
+				component.SkyboxScene = SceneFile.Load( skyboxPath ) ?? throw new InvalidOperationException( $"{path}: could not load skybox scene '{skyboxPath}'." );
+				component.Enabled = true;
+			}
+			Log.Info( $"{path}{(skybox ? " skybox" : "")}: built in {timer.Elapsed.TotalSeconds:0.0}s (world {worldSeconds:0.0}s, static props {propSeconds:0.0}s, "
+				+ $"{RespawnAssets.PakLoads - pakLoads} RPak loads taking {RespawnAssets.PakSeconds - pakSeconds:0.0}s)" );
 		}
-		Log.Info( $"{path}{(skybox ? " skybox" : "")}: built in {timer.Elapsed.TotalSeconds:0.0}s (world {worldSeconds:0.0}s, static props {propSeconds:0.0}s, "
-			+ $"{RespawnAssets.PakLoads - pakLoads} RPak loads taking {RespawnAssets.PakSeconds - pakSeconds:0.0}s)" );
+		finally
+		{
+			if ( !skybox )
+				Mount.Assets?.ReleaseMipCache();
+		}
 	}
 
 	private static readonly Dictionary<uint, (int Lump, int Stride)> VertexLumps = new()
@@ -687,9 +699,9 @@ internal sealed partial class RespawnMapLoader( string path, bool skybox = false
 	}
 
 	/// <summary>Static props, lit by the map's light probe volumes like everything else without lightmaps.</summary>
-	private void BuildStaticProps( RespawnBsp bsp, GameObject world, Func<Vector3, bool> keep )
+	private void BuildStaticProps( (string[] Models, RespawnBsp.StaticProp[] Props) staticProps, GameObject world, Func<Vector3, bool> keep )
 	{
-		var (names, props) = bsp.StaticProps();
+		var (names, props) = staticProps;
 		if ( props.Length == 0 )
 			return;
 		var parent = new GameObject( true, "static_props" ) { Parent = world, IsStatic = true };
@@ -818,7 +830,12 @@ internal sealed partial class RespawnMapLoader( string path, bool skybox = false
 		{
 			var classname = entity.GetValueOrDefault( "classname" ) ?? "";
 			var model = entity.GetValueOrDefault( "model" );
-			if ( string.IsNullOrEmpty( model ) || classname.StartsWith( "trigger_" ) || classname.StartsWith( "func_window_hint" )
+			var isIgnoredEntity = classname.StartsWith( "trigger_", StringComparison.OrdinalIgnoreCase )
+				|| classname.StartsWith( "func_window_hint", StringComparison.OrdinalIgnoreCase )
+				|| classname.Equals( "func_brush", StringComparison.OrdinalIgnoreCase )
+				|| classname.StartsWith( "info_", StringComparison.OrdinalIgnoreCase )
+				|| classname.Equals( "script_ref", StringComparison.OrdinalIgnoreCase );
+			if ( string.IsNullOrEmpty( model ) || isIgnoredEntity
 				|| !keep( ParseVector( entity.GetValueOrDefault( "origin" ) ) ) )
 				continue;
 			// Spawners are templates the level's scripts spawn from as it plays; nothing stands there at load.

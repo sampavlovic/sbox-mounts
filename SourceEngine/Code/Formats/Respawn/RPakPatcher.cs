@@ -17,8 +17,14 @@ internal sealed class RPakPatcher
 
 	private static readonly long[] FixedSizes = [0, 0, 0, 0, 3, 7, 6];
 
+	public readonly record struct SourceSegment( long Length, Func<ReadOnlyMemory<byte>> Load );
+
 	private readonly byte[] _stream;
-	private readonly byte[] _source;
+	private readonly SourceSegment[] _segments;
+	private readonly long _sourceLength;
+	private long _segmentStart;
+	private int _segmentIndex;
+	private ReadOnlyMemory<byte> _current;
 	private long _sourcePosition;
 	private int _dataPosition;
 
@@ -32,14 +38,16 @@ internal sealed class RPakPatcher
 	private long _left;
 
 	/// <param name="stream">The patch edit stream.</param>
-	/// <param name="source">The paks the patch reads from, in chain order, each without its header.</param>
-	/// <param name="sourceStart">Where the pages this pak carries itself start in <paramref name="source"/>.</param>
+	/// <param name="segments">The paks the patch reads from, in chain order, loaded on demand and released once passed.</param>
+	/// <param name="sourceStart">Where the pages this pak carries itself start in the source chain.</param>
 	/// <param name="ownSize">The size of those pages, which are copied before the first command.</param>
-	public RPakPatcher( byte[] stream, byte[] source, long sourceStart, long ownSize )
+	public RPakPatcher( byte[] stream, SourceSegment[] segments, long sourceStart, long ownSize )
 	{
 		_stream = new byte[stream.Length + 16];
 		stream.CopyTo( _stream, 0 );
-		_source = source;
+		_segments = segments;
+		foreach ( var segment in segments )
+			_sourceLength += segment.Length;
 		_sourcePosition = sourceStart;
 
 		var position = ReadCodeTable( 0, 6, _ops, _opLengths );
@@ -142,7 +150,7 @@ internal sealed class RPakPatcher
 		return true;
 	}
 
-	private long SourceLeft => _source.Length - _sourcePosition;
+	private long SourceLeft => _sourceLength - _sourcePosition;
 
 	private void Run( ref Span<byte> page )
 	{
@@ -198,13 +206,38 @@ internal sealed class RPakPatcher
 		}
 	}
 
+	private ReadOnlySpan<byte> EnsureSegment()
+	{
+		while ( _segmentIndex < _segments.Length && _sourcePosition >= _segmentStart + _segments[_segmentIndex].Length )
+		{
+			_segmentStart += _segments[_segmentIndex].Length;
+			_segments[_segmentIndex] = default;
+			_current = default;
+			_segmentIndex++;
+		}
+		if ( _segmentIndex >= _segments.Length )
+			return default;
+		if ( _current.IsEmpty )
+			_current = _segments[_segmentIndex].Load();
+		return _current.Span[(int)(_sourcePosition - _segmentStart)..];
+	}
+
 	private void CopySource( ref Span<byte> page )
 	{
 		var count = (int)Math.Min( Math.Min( _left, SourceLeft ), page.Length );
-		_source.AsSpan( (int)_sourcePosition, count ).CopyTo( page );
-		page = page[count..];
-		_sourcePosition += count;
-		_left -= count;
+		var remaining = count;
+		while ( remaining > 0 )
+		{
+			var available = EnsureSegment();
+			if ( available.IsEmpty )
+				break;
+			var take = Math.Min( remaining, available.Length );
+			available[..take].CopyTo( page );
+			page = page[take..];
+			_sourcePosition += take;
+			remaining -= take;
+		}
+		_left -= count - remaining;
 	}
 
 	/// <summary>Copies up to <paramref name="limit"/> new bytes into the page and returns how many fit.</summary>

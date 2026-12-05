@@ -75,7 +75,13 @@ internal sealed partial class RespawnAssets
 			var offset = 0;
 			for ( var smaller = layout.Total - 1; smaller > mip; smaller-- )
 				offset += (layout.SlicePitch( smaller ) + 15) & ~15;
-			var data = texture.Mips.AsSpan( offset, layout.SlicePitch( mip ) );
+			var atlasMips = GetTextureMips( entry.Pak, image.Atlas );
+			if ( atlasMips is null || offset + layout.SlicePitch( mip ) > atlasMips.Length )
+			{
+				Log.Trace( $"Titanfall 2: UI image '{name}': its atlas {image.Atlas:X16} permanent mips are unavailable." );
+				return null;
+			}
+			var data = atlasMips.AsSpan( offset, layout.SlicePitch( mip ) );
 			int atlasWidth = Math.Max( 1, layout.Width >> mip ), atlasHeight = Math.Max( 1, layout.Height >> mip );
 			// A smaller mip shrinks the frame with it.
 			var scale = atlasWidth / (float)image.AtlasWidth;

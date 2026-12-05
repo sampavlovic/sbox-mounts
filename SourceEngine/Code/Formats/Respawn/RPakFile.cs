@@ -33,6 +33,26 @@ internal sealed class RPakFile
 	private readonly byte[] _data;
 	private readonly int[] _pages;
 
+	private static void ValidateHeader( string path, ReadOnlySpan<byte> header )
+	{
+		if ( BinaryPrimitives.ReadUInt32LittleEndian( header ) != FourCC( "RPak" ) )
+			throw new InvalidDataException( $"{path}: not an RPak." );
+		if ( BinaryPrimitives.ReadUInt16LittleEndian( header[4..] ) != 7 )
+			throw new InvalidDataException( $"{path}: unsupported RPak version." );
+		var flags = BinaryPrimitives.ReadUInt16LittleEndian( header[6..] );
+		if ( (flags & 0x200) != 0 )
+			throw new NotSupportedException( $"{path}: Oodle-compressed RPaks are not supported." );
+	}
+
+	private static long ReadDecompressedSize( BaseFileSystem fileSystem, string path )
+	{
+		Span<byte> header = stackalloc byte[HeaderSize];
+		using ( var stream = fileSystem.OpenRead( path ) )
+			stream.ReadExactly( header );
+		ValidateHeader( path, header );
+		return BinaryPrimitives.ReadInt64LittleEndian( header[0x28..] );
+	}
+
 	/// <summary>Reads and decompresses a pak file, returning it with trailing padding.</summary>
 	private static byte[] Load( BaseFileSystem fileSystem, string path )
 	{
@@ -46,14 +66,9 @@ internal sealed class RPakFile
 		}
 
 		var header = file.AsSpan( 0, HeaderSize );
-		if ( BinaryPrimitives.ReadUInt32LittleEndian( header ) != FourCC( "RPak" ) )
-			throw new InvalidDataException( $"{path}: not an RPak." );
-		if ( BinaryPrimitives.ReadUInt16LittleEndian( header[4..] ) != 7 )
-			throw new InvalidDataException( $"{path}: unsupported RPak version." );
+		ValidateHeader( path, header );
 		var flags = BinaryPrimitives.ReadUInt16LittleEndian( header[6..] );
 		var decompressedSize = BinaryPrimitives.ReadInt64LittleEndian( header[0x28..] );
-		if ( (flags & 0x200) != 0 )
-			throw new NotSupportedException( $"{path}: Oodle-compressed RPaks are not supported." );
 		if ( (flags & 0x100) == 0 )
 			return file;
 		var data = RTechDecompressor.Decompress( file, length, HeaderSize );
@@ -128,9 +143,11 @@ internal sealed class RPakFile
 			// this pak carries itself; those come straight after the edit stream and are copied as they are.
 			_data = new byte[end + RTechDecompressor.Padding];
 			top.AsSpan( 0, nonPaged ).CopyTo( _data );
-			var source = LoadPatchSource( fileSystem, path, top, decompressedSize, patchLevels );
+			var editStream = top.AsSpan( nonPaged, patchStreamSize ).ToArray();
+			var patchSegments = CreatePatchSegments( fileSystem, path, top, decompressedSize, patchLevels );
+			top = null;
 			var ownPages = nonPaged + patchStreamSize;
-			var patcher = new RPakPatcher( top.AsSpan( nonPaged, patchStreamSize ).ToArray(), source, ownPages, decompressedSize - ownPages );
+			var patcher = new RPakPatcher( editStream, patchSegments, ownPages, decompressedSize - ownPages );
 			for ( var i = 0; i < pages; i++ )
 			{
 				var page = (firstPage + i) % pages;
@@ -139,41 +156,44 @@ internal sealed class RPakFile
 			}
 		}
 
+		var dataSpan = _data.AsSpan();
+		int DataI32( int at ) => BinaryPrimitives.ReadInt32LittleEndian( _data.AsSpan( at ) );
+
 		Assets = new Asset[assets];
 		for ( var i = 0; i < assets; i++ )
 		{
 			var a = assetTable + i * AssetSize;
 			Assets[i] = new Asset(
-				BinaryPrimitives.ReadUInt64LittleEndian( span[a..] ),
-				BinaryPrimitives.ReadUInt32LittleEndian( span[(a + 0x44)..] ),
-				I32( a + 0x40 ),
-				new PagePtr( I32( a + 0x10 ), I32( a + 0x14 ) ),
-				new PagePtr( I32( a + 0x18 ), I32( a + 0x1C ) ),
-				BinaryPrimitives.ReadInt64LittleEndian( span[(a + 0x20)..] ),
-				I32( a + 0x3C ) );
+				BinaryPrimitives.ReadUInt64LittleEndian( dataSpan[a..] ),
+				BinaryPrimitives.ReadUInt32LittleEndian( dataSpan[(a + 0x44)..] ),
+				DataI32( a + 0x40 ),
+				new PagePtr( DataI32( a + 0x10 ), DataI32( a + 0x14 ) ),
+				new PagePtr( DataI32( a + 0x18 ), DataI32( a + 0x1C ) ),
+				BinaryPrimitives.ReadInt64LittleEndian( dataSpan[(a + 0x20)..] ),
+				DataI32( a + 0x3C ) );
 		}
 	}
 
 	/// <summary>
 	/// What a patch reads from: this pak's decompressed data, then the data of each pak its header lists, in that order and
-	/// without their headers. Those are the same pak at earlier patch levels, "name.rpak" for 0 and "name(NN).rpak" after.
+	/// without their headers. Older patch levels are decompressed lazily and dropped as the patcher moves past them.
 	/// </summary>
-	private static byte[] LoadPatchSource( BaseFileSystem fileSystem, string path, byte[] top, long topSize, int[] patchLevels )
+	private static RPakPatcher.SourceSegment[] CreatePatchSegments( BaseFileSystem fileSystem, string path, byte[] top, long topSize, int[] patchLevels )
 	{
 		var name = System.Text.RegularExpressions.Regex.Replace( System.IO.Path.GetFileNameWithoutExtension( path ), @"\(\d+\)$", "" );
 		var directory = path[..(path.LastIndexOf( '/' ) + 1)];
-		var older = patchLevels.Select( level => Load( fileSystem, $"{directory}{name}{(level == 0 ? "" : $"({level:D2})")}.rpak" ) ).ToArray();
-		static int DataSize( byte[] pak ) => (int)BinaryPrimitives.ReadInt64LittleEndian( pak.AsSpan( 0x28 ) ) - HeaderSize;
-
-		var source = new byte[topSize + older.Sum( pak => (long)DataSize( pak ) )];
-		top.AsSpan( 0, (int)topSize ).CopyTo( source );
-		var at = (int)topSize;
-		foreach ( var pak in older )
+		var segments = new RPakPatcher.SourceSegment[1 + patchLevels.Length];
+		segments[0] = new( topSize, () => top.AsMemory( 0, (int)topSize ) );
+		for ( var i = 0; i < patchLevels.Length; i++ )
 		{
-			pak.AsSpan( HeaderSize, DataSize( pak ) ).CopyTo( source.AsSpan( at ) );
-			at += DataSize( pak );
+			var level = patchLevels[i];
+			var olderPath = $"{directory}{name}{(level == 0 ? "" : $"({level:D2})")}.rpak";
+			var dataSize = checked((int)(ReadDecompressedSize( fileSystem, olderPath ) - HeaderSize));
+			if ( dataSize < 0 )
+				throw new InvalidDataException( $"{olderPath}: decompressed size is smaller than the RPak header." );
+			segments[1 + i] = new( dataSize, () => Load( fileSystem, olderPath ).AsMemory( HeaderSize, dataSize ) );
 		}
-		return source;
+		return segments;
 	}
 
 	public ReadOnlySpan<byte> Read( PagePtr pointer, int length )

@@ -2,6 +2,7 @@ using System;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Text.RegularExpressions;
+using Sandbox.Engine.Settings;
 
 namespace Source1;
 
@@ -27,8 +28,16 @@ internal sealed partial class RespawnAssets
 	/// (shader sets "uberUnlit...Adf..."). They're left out of maps; they don't hold up outside the game's renderer.
 	/// </summary>
 	public bool IsEffectCard( Material material ) => material?.Name is { } name && _effectCards.ContainsKey( name );
+	private const long MipCacheBudget = 256L * 1024 * 1024;
+	private const int DefaultMaxTextureDimension = 1024;
 	private readonly ConcurrentDictionary<ulong, Texture> _textures = new();
 	private readonly ConcurrentDictionary<int, Lazy<PakData>> _extracted = new();
+	private readonly ConcurrentDictionary<int, WeakReference<PakMips>> _weakMips = new();
+	private readonly Dictionary<int, (PakMips Mips, LinkedListNode<int> Node)> _strongMips = [];
+	private readonly LinkedList<int> _mipLru = new();
+	private long _strongMipBytes;
+	private readonly object _loadLock = new();
+	private readonly object _mipCacheLock = new();
 	private readonly object _timingLock = new();
 	/// <summary>Paks decompressed so far and the time it took, for build timings.</summary>
 	internal static int PakLoads;
@@ -167,8 +176,9 @@ internal sealed partial class RespawnAssets
 	}
 
 	/// <summary>
-	/// What materials and textures need from one pak, copied out so the decompressed pak (hundreds of MB, and its whole
-	/// patch chain for a patched one) can go: material headers and texture lists, texture headers, names and permanent mips.
+	/// Lightweight material and texture metadata copied from one pak so the decompressed pak (hundreds of MB, and its whole
+	/// patch chain for a patched one) can go. Texture permanent mips live in a separate bounded LRU cache and are dropped
+	/// once uploaded to the GPU.
 	/// </summary>
 	private sealed class PakData
 	{
@@ -177,10 +187,16 @@ internal sealed partial class RespawnAssets
 		public readonly Dictionary<ulong, ulong[]> MaterialTextures = [];
 		public readonly Dictionary<ulong, byte[]> MaterialConstants = [];
 		public readonly Dictionary<ulong, string> ShaderSetNames = [];
-		public readonly Dictionary<ulong, (byte[] Header, string Name, byte[] Mips)> Textures = [];
+		public readonly Dictionary<ulong, (byte[] Header, string Name)> Textures = [];
 		public readonly Dictionary<string, UiImage> UiImages = new( StringComparer.OrdinalIgnoreCase );
 		public readonly Dictionary<string, RuiAsset> Ruis = new( StringComparer.OrdinalIgnoreCase );
 		public RuiFont[] Fonts;
+	}
+
+	private sealed class PakMips
+	{
+		public readonly ConcurrentDictionary<ulong, byte[]> ByGuid = new();
+		public long Bytes;
 	}
 
 	private const int MaterialHeaderSize = 0xD0;
@@ -208,10 +224,13 @@ internal sealed partial class RespawnAssets
 
 	private PakData Load( int index )
 	{
+		// Serialize RPak decompression so worker threads do not hold multiple patched pak chains on the LOH at once.
+		lock ( _loadLock )
 		{
 			var timer = System.Diagnostics.Stopwatch.StartNew();
 			var pak = new RPakFile( _fileSystem, _paks[index] );
 			var data = new PakData { StarPaks = pak.StarPaks };
+			var pakMips = new PakMips();
 			foreach ( var asset in pak.Assets )
 			{
 				if ( asset.Type == Matl )
@@ -242,8 +261,13 @@ internal sealed partial class RespawnAssets
 				{
 					var header = pak.Read( asset.Header, TextureHeaderSize ).ToArray();
 					var name = pak.ReadString( pak.ReadPointer( asset.Header, 8 ) ) ?? "";
-					var mips = PermanentMipBytes( header ) is var size and > 0 ? pak.Read( asset.Cpu, size ).ToArray() : [];
-					data.Textures[asset.Guid] = (header, name, mips);
+					data.Textures[asset.Guid] = (header, name);
+					if ( !_textures.ContainsKey( asset.Guid ) && PermanentMipBytes( header ) is var size and > 0 )
+					{
+						var mips = pak.Read( asset.Cpu, size ).ToArray();
+						if ( pakMips.ByGuid.TryAdd( asset.Guid, mips ) )
+							pakMips.Bytes += mips.Length;
+					}
 				}
 				else if ( asset.Type == Uimg )
 					ReadUiImages( pak, asset, data.UiImages );
@@ -252,12 +276,136 @@ internal sealed partial class RespawnAssets
 				else if ( asset.Type == FontAsset )
 					data.Fonts = ReadFonts( pak, asset );
 			}
+			StoreMips( index, pakMips );
 			lock ( _timingLock )
 			{
 				PakLoads++;
 				PakSeconds += timer.Elapsed.TotalSeconds;
 			}
 			return data;
+		}
+	}
+
+	private void StoreMips( int index, PakMips pakMips )
+	{
+		_weakMips[index] = new WeakReference<PakMips>( pakMips );
+		lock ( _mipCacheLock )
+		{
+			if ( _strongMips.Remove( index, out var existing ) )
+			{
+				_mipLru.Remove( existing.Node );
+				_strongMipBytes -= existing.Mips.Bytes;
+			}
+			if ( pakMips.Bytes <= 0 || pakMips.Bytes > MipCacheBudget )
+				return;
+			var node = _mipLru.AddFirst( index );
+			_strongMips.Add( index, (pakMips, node) );
+			_strongMipBytes += pakMips.Bytes;
+			while ( _strongMipBytes > MipCacheBudget && _mipLru.Last is { } last )
+			{
+				_mipLru.RemoveLast();
+				if ( _strongMips.Remove( last.Value, out var evicted ) )
+					_strongMipBytes -= evicted.Mips.Bytes;
+			}
+		}
+	}
+
+	private bool TryGetCachedMip( int index, ulong guid, out byte[] mips )
+	{
+		PakMips pakMips = null;
+		lock ( _mipCacheLock )
+		{
+			if ( _strongMips.TryGetValue( index, out var entry ) )
+			{
+				_mipLru.Remove( entry.Node );
+				_mipLru.AddFirst( entry.Node );
+				pakMips = entry.Mips;
+			}
+		}
+		if ( pakMips is null && _weakMips.TryGetValue( index, out var weak ) && weak.TryGetTarget( out pakMips ) )
+			StoreMips( index, pakMips );
+
+		if ( pakMips is null )
+		{
+			mips = null;
+			return false;
+		}
+		return pakMips.ByGuid.TryGetValue( guid, out mips );
+	}
+
+	private byte[] GetTextureMips( int index, ulong guid )
+	{
+		if ( TryGetCachedMip( index, guid, out var mips ) )
+			return mips;
+
+		lock ( _loadLock )
+		{
+			if ( TryGetCachedMip( index, guid, out mips ) )
+				return mips;
+
+			var timer = System.Diagnostics.Stopwatch.StartNew();
+			var pak = new RPakFile( _fileSystem, _paks[index] );
+			var pakMips = new PakMips();
+			foreach ( var asset in pak.Assets )
+			{
+				if ( asset.Type != Txtr )
+					continue;
+				if ( asset.Guid != guid && _textures.ContainsKey( asset.Guid ) )
+					continue;
+				var header = pak.Read( asset.Header, TextureHeaderSize ).ToArray();
+				if ( PermanentMipBytes( header ) is var size and > 0 )
+				{
+					var bytes = pak.Read( asset.Cpu, size ).ToArray();
+					if ( pakMips.ByGuid.TryAdd( asset.Guid, bytes ) )
+						pakMips.Bytes += bytes.Length;
+				}
+			}
+			StoreMips( index, pakMips );
+			lock ( _timingLock )
+			{
+				PakLoads++;
+				PakSeconds += timer.Elapsed.TotalSeconds;
+			}
+			return pakMips.ByGuid.GetValueOrDefault( guid );
+		}
+	}
+
+	private void ReleaseTextureMip( int index, ulong guid )
+	{
+		PakMips pakMips = null;
+		lock ( _mipCacheLock )
+		{
+			if ( _strongMips.TryGetValue( index, out var entry ) )
+				pakMips = entry.Mips;
+		}
+		if ( pakMips is null && _weakMips.TryGetValue( index, out var weak ) )
+			weak.TryGetTarget( out pakMips );
+		if ( pakMips is null || !pakMips.ByGuid.TryRemove( guid, out var removed ) )
+			return;
+
+		lock ( _mipCacheLock )
+		{
+			pakMips.Bytes -= removed.Length;
+			if ( _strongMips.TryGetValue( index, out var entry ) && ReferenceEquals( entry.Mips, pakMips ) )
+			{
+				_strongMipBytes -= removed.Length;
+				if ( pakMips.ByGuid.IsEmpty )
+				{
+					_mipLru.Remove( entry.Node );
+					_strongMips.Remove( index );
+				}
+			}
+		}
+	}
+
+	/// <summary>Drops strong references to unused CPU-side permanent texture mips after a map build finishes.</summary>
+	internal void ReleaseMipCache()
+	{
+		lock ( _mipCacheLock )
+		{
+			_strongMips.Clear();
+			_mipLru.Clear();
+			_strongMipBytes = 0;
 		}
 	}
 
@@ -478,7 +626,15 @@ internal sealed partial class RespawnAssets
 		return Texture.Create( 1, 1 ).WithData( new byte[] { b, b, b, 255 } ).Finish();
 	} );
 
-	public Texture LoadTexture( ulong guid ) => _textures.GetOrAdd( guid, CreateTexture );
+	public Texture LoadTexture( ulong guid )
+	{
+		if ( _textures.TryGetValue( guid, out var cached ) )
+			return cached;
+		var texture = _textures.GetOrAdd( guid, CreateTexture );
+		if ( texture is not null && _assets.TryGetValue( guid, out var entry ) )
+			ReleaseTextureMip( entry.Pak, guid );
+		return texture;
+	}
 
 	private static (ImageFormat Format, int BlockBytes, int BlockSize) GetFormat( int format ) => format switch
 	{
@@ -494,6 +650,20 @@ internal sealed partial class RespawnAssets
 		31 or 32 => (ImageFormat.RGBA8888, 4, 1),
 		_ => (ImageFormat.None, 0, 0),
 	};
+
+	private static int MaxTextureDimension()
+	{
+		if ( Application.IsDedicatedServer || Application.IsHeadless )
+			return DefaultMaxTextureDimension;
+		return Application.RenderSettings?.TextureQuality switch
+		{
+			TextureQuality.Low => 1024,
+			TextureQuality.Medium => 2048,
+			TextureQuality.High => 4096,
+			TextureQuality.Ultra => int.MaxValue,
+			_ => DefaultMaxTextureDimension
+		};
+	}
 
 	/// <summary>
 	/// Texture v8: mips are stored smallest first. Permanent mips sit in the asset's CPU page; streamed (largest) mips
@@ -529,6 +699,24 @@ internal sealed partial class RespawnAssets
 			}
 		}
 
+		var maxDimension = MaxTextureDimension();
+		// Cap the largest mip uploaded so 2K/4K StarPak textures follow the player's TextureQuality setting.
+		while ( first + 1 < total && Math.Max( Math.Max( 1, width >> first ), Math.Max( 1, height >> first ) ) > maxDimension )
+			first++;
+		if ( first >= streamed + optional )
+			starpak = null;
+
+		byte[] permanentMips = null;
+		if ( permanent > 0 )
+		{
+			permanentMips = GetTextureMips( entry.Pak, guid );
+			if ( permanentMips is null )
+			{
+				Log.Trace( $"RPak texture {guid:X16}: permanent mips are unavailable." );
+				return null;
+			}
+		}
+
 		var size = 0;
 		for ( var mip = first; mip < total; mip++ )
 			size += SlicePitch( mip );
@@ -543,7 +731,7 @@ internal sealed partial class RespawnAssets
 			var destination = data.AsSpan( written, pitch );
 			if ( mip >= streamed + optional )
 			{
-				texture.Mips.AsSpan( permanentOffset, pitch ).CopyTo( destination );
+				permanentMips.AsSpan( permanentOffset, pitch ).CopyTo( destination );
 				permanentOffset += Align( pitch );
 			}
 			else
