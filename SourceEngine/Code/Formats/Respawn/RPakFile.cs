@@ -162,7 +162,9 @@ internal sealed class RPakFile
 	{
 		var name = System.Text.RegularExpressions.Regex.Replace( System.IO.Path.GetFileNameWithoutExtension( path ), @"\(\d+\)$", "" );
 		var directory = path[..(path.LastIndexOf( '/' ) + 1)];
-		var older = patchLevels.Select( level => Load( fileSystem, $"{directory}{name}{(level == 0 ? "" : $"({level:D2})")}.rpak" ) ).ToArray();
+		var older = new byte[patchLevels.Length][];
+		Sandbox.Utility.Parallel.For( 0, older.Length, i =>
+			older[i] = Load( fileSystem, $"{directory}{name}{(patchLevels[i] == 0 ? "" : $"({patchLevels[i]:D2})")}.rpak" ) );
 		static int DataSize( byte[] pak ) => (int)BinaryPrimitives.ReadInt64LittleEndian( pak.AsSpan( 0x28 ) ) - HeaderSize;
 
 		var source = new byte[topSize + older.Sum( pak => (long)DataSize( pak ) )];

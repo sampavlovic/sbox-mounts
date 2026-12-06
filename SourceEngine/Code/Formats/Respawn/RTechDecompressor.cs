@@ -1,6 +1,7 @@
 using System;
 using System.Buffers.Binary;
 using System.IO;
+using System.Runtime.CompilerServices;
 
 namespace Source1;
 
@@ -56,7 +57,6 @@ internal static class RTechDecompressor
 
 		public readonly ulong OutputSize;
 		private ulong _output;
-		private bool _afterLiterals;
 
 		public Decoder( byte[] input, ulong length, ulong headerSize )
 		{
@@ -129,49 +129,152 @@ internal static class RTechDecompressor
 		/// A run or match length: three bits pick a short form, or zero bits then four more pick a long one, each a base plus
 		/// extra bits. A long match may need more bits than the window holds, so it can pull one more byte in first.
 		/// </summary>
-		private uint ReadLength( bool mayExtend )
+		[MethodImpl( MethodImplOptions.AggressiveInlining )]
+		private static uint ReadLength( byte[] input, ref ulong bits, ref int consumed, ref ulong cursor, bool mayExtend )
 		{
-			var form = (int)(_bits & 7);
+			var form = (int)(bits & 7);
 			uint lengthBase;
 			int extraBits;
 			if ( form != 0 )
 			{
 				lengthBase = ShortLengthBase[form];
 				extraBits = ShortLengthBits[form];
-				Take( 3 );
+				bits >>= 3;
+				consumed += 3;
 			}
 			else
 			{
-				var index = (int)(_bits >> 3) & 15;
+				var index = (int)(bits >> 3) & 15;
 				lengthBase = LongLengthBase[index];
 				extraBits = LongLengthBits[index];
-				Take( 7 );
-				if ( mayExtend && _consumed + extraBits > 63 )
+				bits >>= 7;
+				consumed += 7;
+				if ( mayExtend && consumed + extraBits > 63 )
 				{
-					_bits |= (ulong)_input[(int)_cursor++] << (64 - _consumed);
-					_consumed -= 8;
+					bits |= (ulong)input[(int)cursor++] << (64 - consumed);
+					consumed -= 8;
 				}
 			}
-			return lengthBase + (uint)Take( extraBits );
+			var value = lengthBase + (uint)(bits & ((1UL << extraBits) - 1));
+			bits >>= extraBits;
+			consumed += extraBits;
+			return value;
 		}
 
 		public void Run( byte[] output )
 		{
 			if ( _inputLength < _required )
 				throw new InvalidDataException( "RTech stream is truncated." );
+
+			// Hot state in locals and few calls per token: editor builds run mount code without JIT optimisation.
+			var input = _input;
+			var tokens = Tokens;
+			var codeLengths = CodeLengths;
+			var distanceBase = DistanceBase;
+			var distanceCodeLengths = DistanceCodeLengths;
+			var bits = _bits;
+			var consumed = _consumed;
+			var cursor = _cursor;
+			var position = _output;
+			var afterLiterals = 0;
+			var inputFrameMask = _inputFrameMask;
+			var outputFrameMask = _outputFrameMask;
+			var outputSize = OutputSize;
+			var end = Math.Min( _inputFrameEnd, _blockEnd );
 			while ( true )
 			{
-				var index = (_afterLiterals ? 256 : 0) + (int)(_bits & 0xFF);
-				var token = (sbyte)Tokens[index];
-				var longRun = LongRunToken[_afterLiterals ? 1 : 0];
-				Take( CodeLengths[index] );
+				var index = afterLiterals + (int)(bits & 0xFF);
+				var token = (sbyte)tokens[index];
+				int used = codeLengths[index];
+				bits >>= used;
+				consumed += used;
 				if ( token < 0 )
-					CopyLiterals( output, -token, longRun );
-				else
-					CopyMatch( output, token );
-
-				if ( _cursor >= Math.Min( _inputFrameEnd, _blockEnd ) )
 				{
+					var count = 16;
+					var advance = -token;
+					if ( advance == (afterLiterals == 0 ? 17 : 1) )
+					{
+						// A long run, unless the copy would cross a frame or the end of the output, where it starts from one byte.
+						if ( (inputFrameMask & ~cursor) < 15 || (outputFrameMask & ~position) < 15 || outputSize - position < 16 )
+							advance = 1;
+						advance += (int)ReadLength( input, ref bits, ref consumed, ref cursor, false );
+						count = advance;
+					}
+					Buffer.BlockCopy( input, (int)cursor, output, (int)position, count );
+					cursor += (ulong)advance;
+					position += (ulong)advance;
+					afterLiterals = 256;
+				}
+				else
+				{
+					// The distance's low part is a 6-bit prefix code; four bits (or six, for the longest) give its high bit count.
+					var high = (int)(bits & 15);
+					var codeShift = 4;
+					if ( high == 15 )
+					{
+						high += (int)(bits >> 4) & 3;
+						codeShift = 6;
+					}
+					var symbol = (int)(bits >> codeShift) & 63;
+					used = codeShift + distanceCodeLengths[symbol];
+					bits >>= used;
+					var highMask = (1UL << high) - 1;
+					var distance = distanceBase[symbol] + 16 * (highMask + (bits & highMask));
+					bits >>= high;
+					consumed += used + high;
+					afterLiterals = 0;
+
+					// Matches copy forward in 8-byte words; a memmove no longer than the distance only reads finished bytes.
+					var to = (int)position;
+					var from = (int)(position - distance);
+					if ( token != 17 )
+					{
+						if ( distance >= 16 )
+						{
+							Buffer.BlockCopy( output, from, output, to, 16 );
+						}
+						else
+						{
+							Buffer.BlockCopy( output, from, output, to, 8 );
+							Buffer.BlockCopy( output, from + 8, output, to + 8, 8 );
+						}
+						position += (ulong)token;
+					}
+					else
+					{
+						var length = (int)ReadLength( input, ref bits, ref consumed, ref cursor, true ) + 17;
+						if ( distance >= 8 )
+						{
+							var size = (length + 7) & ~7;
+							var step = distance < (ulong)size ? (int)distance : size;
+							for ( var i = 0; i < size; i += step )
+								Buffer.BlockCopy( output, from + i, output, to + i, Math.Min( step, size - i ) );
+						}
+						else
+						{
+							length -= 13;
+							if ( distance == 1 )
+							{
+								// A run of one byte, filled in whole 8-byte words.
+								output.AsSpan( to, (length + 7) & ~7 ).Fill( output[from] );
+							}
+							else
+							{
+								// Byte by byte, so the copy repeats the bytes it has just written.
+								for ( var i = 0; i < length; i++ )
+									output[to + i] = output[from + i];
+							}
+						}
+						position += (ulong)length;
+					}
+				}
+
+				if ( cursor >= end )
+				{
+					_bits = bits;
+					_consumed = consumed;
+					_cursor = cursor;
+					_output = position;
 					if ( _output == _outputFrameEnd )
 					{
 						if ( _output == OutputSize )
@@ -183,83 +286,18 @@ internal static class RTechDecompressor
 						_cursor = (_cursor + 7) & ~_inputFrameMask;
 						_inputFrameEnd += _inputFrameMask + 1;
 					}
+					bits = _bits;
+					consumed = _consumed;
+					cursor = _cursor;
+					end = Math.Min( _inputFrameEnd, _blockEnd );
 				}
-				Refill();
+
+				// Every token takes at least one bit, so the refill never needs the empty-window check.
+				bits = (bits | (BitConverter.ToUInt64( input, (int)cursor ) << (64 - consumed))) & (ulong.MaxValue >> (consumed & 7));
+				cursor += (ulong)(consumed >> 3);
+				consumed &= 7;
 			}
 		}
-
-		private void CopyLiterals( byte[] output, int count, int longRun )
-		{
-			_afterLiterals = true;
-			if ( count == longRun )
-			{
-				// A long run, unless the copy would cross a frame or the end of the output, where it starts from one byte.
-				if ( (_inputFrameMask & ~_cursor) < 15 || (_outputFrameMask & ~_output) < 15 || OutputSize - _output < 16 )
-					count = 1;
-				count += (int)ReadLength( false );
-				_input.AsSpan( (int)_cursor, count ).CopyTo( output.AsSpan( (int)_output ) );
-			}
-			else
-			{
-				_input.AsSpan( (int)_cursor, 16 ).CopyTo( output.AsSpan( (int)_output ) );
-			}
-			_cursor += (ulong)count;
-			_output += (ulong)count;
-		}
-
-		private void CopyMatch( byte[] output, int token )
-		{
-			_afterLiterals = false;
-
-			// The distance's low part is a 6-bit prefix code; four bits (or six, for the longest) give its high bit count.
-			var high = (int)(_bits & 15);
-			var codeShift = 4;
-			if ( high == 15 )
-			{
-				high += (int)(_bits >> 4) & 3;
-				codeShift = 6;
-			}
-			var symbol = (int)(_bits >> codeShift) & 63;
-			Take( codeShift + DistanceCodeLengths[symbol] );
-			var distance = DistanceBase[symbol] + 16 * ((1UL << high) - 1 + Take( high ));
-
-			var to = (int)_output;
-			var from = (int)(_output - distance);
-			if ( token != 17 )
-			{
-				// Two 8-byte copies: with a distance under 16 the second reads what the first wrote.
-				Copy64( output, to, from );
-				Copy64( output, to + 8, from + 8 );
-				_output += (ulong)token;
-				return;
-			}
-
-			var length = (int)ReadLength( true ) + 17;
-			if ( distance >= 8 )
-			{
-				for ( var i = 0; i < length; i += 8 )
-					Copy64( output, to + i, from + i );
-				_output += (ulong)length;
-				return;
-			}
-
-			length -= 13;
-			if ( distance == 1 )
-			{
-				// A run of one byte, filled in whole 8-byte words.
-				output.AsSpan( to, (length + 7) & ~7 ).Fill( output[from] );
-			}
-			else
-			{
-				// Byte by byte, so the copy repeats the bytes it has just written.
-				for ( var i = 0; i < length; i++ )
-					output[to + i] = output[from + i];
-			}
-			_output += (ulong)length;
-		}
-
-		private static void Copy64( byte[] data, int to, int from ) =>
-			BinaryPrimitives.WriteUInt64LittleEndian( data.AsSpan( to ), BinaryPrimitives.ReadUInt64LittleEndian( data.AsSpan( from ) ) );
 
 		/// <summary>Each output frame starts a new block: a skipped bit, then the block's compressed size.</summary>
 		private void StartBlock()
@@ -291,9 +329,6 @@ internal static class RTechDecompressor
 	private static readonly byte[] LongLengthBits = [5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 9, 9, 13, 17, 21];
 	private static readonly byte[] ShortLengthBase = [0, 0, 2, 4, 6, 8, 10, 42];
 	private static readonly byte[] ShortLengthBits = [0, 1, 1, 1, 1, 1, 5, 5];
-
-	/// <summary>The literal-run token that means a long run, after a match and after literals.</summary>
-	private static readonly int[] LongRunToken = [17, 1];
 
 	/// <summary>Per state (after a match, after literals) and next 8 bits: the token, negative for a literal run.</summary>
 	private static readonly byte[] Tokens =

@@ -342,12 +342,35 @@ internal sealed partial class RespawnAssets
 		return _materials.GetOrAdd( resourceName, _ => CreateMaterial( guid, resourceName ) );
 	}
 
-	/// <summary>Texture GUIDs bound by a material, with the texture names that identify their slots.</summary>
 	/// <summary>Decompresses the paks a material and its textures are in, about a second each, so creating it later doesn't.</summary>
 	public void Warm( string name )
 	{
 		if ( TryFindMaterial( name, out var guid ) )
 			GetMaterialTextures( guid );
+	}
+
+	/// <summary>
+	/// Decompresses, side by side, common (the first pak, which every map's shader sets fall back to) and the paks the
+	/// named materials are in, then the paks their textures are in.
+	/// </summary>
+	public void Warm( IEnumerable<string> names )
+	{
+		var materials = names.Select( name => TryFindMaterial( name, out var guid ) ? guid : 0 ).Where( guid => guid != 0 ).Distinct().ToArray();
+		ExtractAll( materials.Select( guid => _assets[guid].Pak ).Prepend( 0 ) );
+		ExtractAll( materials
+			.SelectMany( guid => TryExtract( _assets[guid].Pak )?.MaterialTextures.GetValueOrDefault( guid ) ?? [] )
+			.Where( texture => _assets.TryGetValue( texture, out var entry ) && entry.Asset.Type == Txtr )
+			.Select( texture => _assets[texture].Pak ) );
+	}
+
+	private void ExtractAll( IEnumerable<int> paks ) =>
+		Sandbox.Utility.Parallel.ForEach( paks.Where( pak => pak < _paks.Count ).Distinct().ToArray(), pak => TryExtract( pak ) );
+
+	/// <summary>A pak's data, or null when it can't be read; the error comes back when the pak is used.</summary>
+	private PakData TryExtract( int pak )
+	{
+		try { return Extract( pak ); }
+		catch ( Exception e ) when ( e is IOException or InvalidDataException or NotSupportedException ) { return null; }
 	}
 
 	public IReadOnlyList<(ulong Guid, string Name)> GetMaterialTextures( ulong guid )

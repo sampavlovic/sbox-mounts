@@ -81,17 +81,20 @@ partial class RespawnMapLoader
 		var textures = new BspProbeTextures( $"source1/{Host.Ident}/{path}" );
 		var root = new GameObject( false, "light probe volumes" ) { Parent = world };
 		var counts = new Vector3Int( ProbeCells, ProbeCells, ProbeCells );
-		Span<Vector3> cube = stackalloc Vector3[6];
-		// The sun is indexed light 0 (see BuildEntities). The game's model shaders light a model with the sun whenever its
-		// probe's sun visibility (skyDirSunVis.w) is above zero, shadowed by the cascades, and only use that visibility past
-		// the last cascade. Probes store it as 8192 (lit) or 1 (shadowed, gate still open), so in cascade range every probe
-		// gets the whole sun and the cascades decide.
-		ReadOnlySpan<int> sunLight = [0, -1, -1, -1];
-		Span<float> sunStrength = stackalloc float[4];
-		foreach ( var (bx, by, bz) in bricks )
+		var brickList = bricks.ToArray();
+		var brickData = new BspProbeTextureData[brickList.Length];
+		Sandbox.Utility.Parallel.For( 0, brickList.Length, b =>
 		{
+			Span<Vector3> cube = stackalloc Vector3[6];
+			// The sun is indexed light 0 (see BuildEntities). The game's model shaders light a model with the sun whenever its
+			// probe's sun visibility (skyDirSunVis.w) is above zero, shadowed by the cascades, and only use that visibility past
+			// the last cascade. Probes store it as 8192 (lit) or 1 (shadowed, gate still open), so in cascade range every probe
+			// gets the whole sun and the cascades decide.
+			ReadOnlySpan<int> sunLight = [0, -1, -1, -1];
+			Span<float> sunStrength = stackalloc float[4];
+			var (bx, by, bz) = brickList[b];
 			var mins = new Vector3( bx, by, bz ) * ProbeBrick;
-			var data = new BspProbeTextureData( counts );
+			var data = brickData[b] = new BspProbeTextureData( counts );
 			for ( var z = 0; z < ProbeCells; z++ )
 				for ( var y = 0; y < ProbeCells; y++ )
 					for ( var x = 0; x < ProbeCells; x++ )
@@ -107,10 +110,13 @@ partial class RespawnMapLoader
 						}
 						data.Write( x + ProbeCells * (y + ProbeCells * z), cube, sunLight, sunStrength );
 					}
-			var go = new GameObject( false, $"light probes {bx} {by} {bz}" ) { Parent = root, LocalPosition = mins + ProbeBrick / 2f };
+		} );
+		foreach ( var (b, (bx, by, bz)) in brickList.Index() )
+		{
+			var go = new GameObject( false, $"light probes {bx} {by} {bz}" ) { Parent = root, LocalPosition = new Vector3( bx, by, bz ) * ProbeBrick + ProbeBrick / 2f };
 			var volume = go.AddComponent<LightProbeVolume>();
 			volume.Bounds = new BBox( new Vector3( -ProbeBrick / 2f ), new Vector3( ProbeBrick / 2f ) );
-			textures.Add( volume, counts, data );
+			textures.Add( volume, counts, brickData[b] );
 			go.Enabled = true;
 		}
 		textures.Finish();

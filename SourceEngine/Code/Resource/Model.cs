@@ -13,6 +13,8 @@ internal sealed class ModelLoader( string fullPath, bool mirrored = false ) : Re
 		// A synchronous caller can wait for an existing worker read without pumping the main thread.
 		var pending = _prepared;
 		var source = pending is null ? Host.ReadSourceModel( fullPath, animated: true ) : pending.GetAwaiter().GetResult();
+		if ( pending is not null && ReferenceEquals( _prepared, pending ) )
+			_prepared = null;
 		var model = source.Build( Path, mirrored );
 		if ( model.IsValid() && !model.IsError )
 			_built = new( model );
@@ -32,6 +34,18 @@ internal sealed class ModelLoader( string fullPath, bool mirrored = false ) : Re
 			return loader.LoadPreparedAsync();
 		return Model.LoadAsync( path );
 	}
+
+	/// <summary>Starts reading a model's files on a worker thread, for a later <see cref="Model.Load(string)"/> to wait for.</summary>
+	internal static void Prepare( string path )
+	{
+		const string scheme = "mount://";
+		if ( path.IndexOf( '/', scheme.Length ) is var end and > 0
+			&& Sandbox.Mounting.Directory.Get( path[scheme.Length..end] )?.GetByPath( path ) is ModelLoader loader
+			&& loader._built?.TryGetTarget( out _ ) != true )
+			loader.StartRead();
+	}
+
+	private void StartRead() => _prepared ??= Host.PrepareSourceModel( fullPath );
 
 	internal async Task<Model> LoadPreparedAsync()
 	{

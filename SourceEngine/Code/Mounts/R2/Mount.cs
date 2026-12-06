@@ -180,9 +180,21 @@ public sealed class Mount : SourceGameMount
 	private protected override IEnumerable<ContentSource> FindContent( InitializeContext context ) =>
 		context.GetFileSystem( AppId ) is { } fs ? FindContent( fs ) : null;
 
+	/// <summary>
+	/// Decompresses common, which every map and model needs, a few seconds in the background. The editor mounts before its
+	/// project's data folder, which holds the pak index, exists, so this waits for it (ponytail: up to 30 s, then goes on without).
+	/// </summary>
+	private static Task WarmCommon( Lazy<RespawnAssets> assets ) => GameTask.RunInThreadAsync( async () =>
+	{
+		for ( var i = 0; i < 300 && FileSystem.Data is null; i++ )
+			await Task.Delay( 100 );
+		assets.Value?.Warm( [] );
+	} );
+
 	internal IEnumerable<ContentSource> FindContent( BaseFileSystem fs )
 	{
 		assets = new Lazy<RespawnAssets>( () => new RespawnAssets( fs, "r2" ) );
+		_ = WarmCommon( assets );
 		miles = new Lazy<MilesBank>( () => MilesBank.Open( fs, "r2/sound" ) );
 		if ( !fs.DirectoryExists( "vpk" ) )
 			return [];

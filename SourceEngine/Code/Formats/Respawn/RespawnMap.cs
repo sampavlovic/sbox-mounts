@@ -35,7 +35,15 @@ internal sealed class RespawnBsp
 		BinaryPrimitives.ReadInt32LittleEndian( _bsp.AsSpan( 16 + lump * 16 ) ),
 		BinaryPrimitives.ReadInt32LittleEndian( _bsp.AsSpan( 20 + lump * 16 ) ) );
 
-	public byte[] Lump( int lump )
+	public string FilePath => _path;
+	private readonly System.Collections.Concurrent.ConcurrentDictionary<int, byte[]> _lumps = new();
+
+	/// <summary>Reads lumps side by side ahead of their use; each patched one is its own LZHAM-compressed file.</summary>
+	public void Prefetch( params int[] lumps ) => Sandbox.Utility.Parallel.ForEach( lumps, lump => Lump( lump ) );
+
+	public byte[] Lump( int lump ) => _lumps.GetOrAdd( lump, ReadLump );
+
+	private byte[] ReadLump( int lump )
 	{
 		if ( _mount.TryOpenContentFile( $"{_path}.{lump:x4}.bsp_lump", out var stream ) )
 		{
@@ -377,12 +385,21 @@ internal sealed partial class RespawnMapLoader( string path, bool skybox = false
 		return room is { } bounds ? new SkyRoom( bounds, origin, scale ) : null;
 	}
 
+	private static RespawnBsp _mapBsp;
+
 	protected override void BuildScene()
 	{
 		_models.Clear();
 		var timer = System.Diagnostics.Stopwatch.StartNew();
 		var (pakLoads, pakSeconds) = (RespawnAssets.PakLoads, RespawnAssets.PakSeconds);
-		var bsp = new RespawnBsp( Mount, path );
+		var bsp = skybox && _mapBsp?.FilePath == path ? _mapBsp : new RespawnBsp( Mount, path );
+		bsp.Prefetch( RespawnBsp.Entities, RespawnBsp.TexData, RespawnBsp.Vertices, RespawnBsp.Models, RespawnBsp.Normals, RespawnBsp.GameLump,
+			RespawnBsp.TexDataStrings, RespawnBsp.TexDataTable, RespawnBsp.VertsUnlit, RespawnBsp.VertsLitFlat, RespawnBsp.VertsLitBump,
+			RespawnBsp.VertsUnlitTs, RespawnBsp.MeshIndices, RespawnBsp.Meshes, RespawnBsp.MeshBounds, RespawnBsp.MaterialSorts,
+			0x36, 0x53, 0x62, 0x65, 0x68, 0x69, 0x7A );
+		// Decompressed on worker threads while the world is built: the paks of the world's materials, the static props' models.
+		var textureNames = bsp.TextureNames();
+		_ = GameTask.RunInThreadAsync( () => Mount.Assets?.Warm( textureNames ) );
 		var entities = bsp.EntityText().SelectMany( RespawnBsp.ParseEntities ).ToList();
 		var meshBoxes = bsp.MeshBoxes();
 		var sky = FindSkyRoom( entities, meshBoxes, bsp.Lump<RespawnBsp.MeshEntry>( RespawnBsp.Meshes ) );
@@ -390,6 +407,10 @@ internal sealed partial class RespawnMapLoader( string path, bool skybox = false
 			return;
 		// The map leaves out the sky room, the skybox keeps only it.
 		bool Keep( Vector3 position ) => skybox == (sky is { } room && room.Bounds.Contains( position ));
+		var (propNames, props) = bsp.StaticProps();
+		foreach ( var name in props.Where( p => (uint)p.Model < propNames.Length && Keep( p.Origin ) ).Select( p => propNames[p.Model] ).Distinct() )
+			if ( Host.GetContentPath( name ) is not null )
+				ModelLoader.Prepare( $"mount://{Host.Ident}/{name}.vmdl" );
 
 		var world = new GameObject( true, skybox ? "3d skybox content" : "worldspawn" );
 		if ( skybox )
@@ -427,7 +448,12 @@ internal sealed partial class RespawnMapLoader( string path, bool skybox = false
 				LocalScale = new Vector3( skyRoom.Scale )
 			};
 			var component = go.AddComponent<Skybox3D>( false );
-			component.SkyboxScene = SceneFile.Load( skyboxPath ) ?? throw new InvalidOperationException( $"{path}: could not load skybox scene '{skyboxPath}'." );
+			// The skybox is built from this same BSP, already read.
+			_mapBsp = bsp;
+			try { component.SkyboxScene = SceneFile.Load( skyboxPath ); }
+			finally { _mapBsp = null; }
+			if ( component.SkyboxScene is null )
+				throw new InvalidOperationException( $"{path}: could not load skybox scene '{skyboxPath}'." );
 			component.Enabled = true;
 		}
 		Log.Info( $"{path}{(skybox ? " skybox" : "")}: built in {timer.Elapsed.TotalSeconds:0.0}s (world {worldSeconds:0.0}s, static props {propSeconds:0.0}s, "
