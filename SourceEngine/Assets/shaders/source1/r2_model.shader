@@ -18,12 +18,14 @@ Feature( F_R2_DECAL, 0..1, "Rendering" );
 struct VertexInput
 {
 	#include "sbox/common_vertex_input.slangh"
+	float4 vR2VertexColor : COLOR0 < Semantic( Color ); >;
 };
 
 struct PixelInput
 {
 	#include "sbox/common_pixel_input.slangh"
 	float2 vR2LightmapUv : TEXCOORD16;
+	float4 vR2VertexColor : COLOR0;
 };
 
 #if ( PROGRAM == VFX_PROGRAM_VS )
@@ -33,6 +35,7 @@ struct PixelInput
 {
 	PixelInput o = ProcessVertex( v );
 	o.vR2LightmapUv = v.vTexCoord2;
+	o.vR2VertexColor = v.vR2VertexColor;
 	return FinalizeVertex( o );
 }
 #endif
@@ -100,6 +103,21 @@ Texture2D g_tEmissive < Channel( RGBA, Box( Emissive ), Srgb ); OutputFormat( DX
 
 CreateInputTexture2D( Opacity, Linear, 8, "None", "_opa", ",0/,0/0", Default4( 1.0, 1.0, 1.0, 1.0 ) );
 Texture2D g_tOpacity < Channel( RGBA, Box( Opacity ), Linear ); OutputFormat( DXT5 ); SrgbRead( false ); >;
+
+CreateInputTexture2D( LayerBlend, Linear, 8, "None", "_bm", ",0/,0/0", Default4( 0.0, 0.0, 0.0, 1.0 ) );
+Texture2D g_tLayerBlend < Channel( RGBA, Box( LayerBlend ), Linear ); OutputFormat( DXT5 ); SrgbRead( false ); >;
+
+CreateInputTexture2D( Color2, Srgb, 8, "None", "_col2", ",0/,0/0", Default4( 1.0, 1.0, 1.0, 1.0 ) );
+Texture2D g_tColor2 < Channel( RGBA, Box( Color2 ), Srgb ); OutputFormat( DXT5 ); SrgbRead( true ); >;
+
+CreateInputTexture2D( Normal2, Linear, 8, "None", "_nml2", ",0/,0/0", Default4( 0.5, 0.5, 1.0, 1.0 ) );
+Texture2D g_tNormal2 < Channel( RGBA, Box( Normal2 ), Linear ); OutputFormat( DXT5 ); SrgbRead( false ); >;
+
+CreateInputTexture2D( Gloss2, Linear, 8, "None", "_gls2", ",0/,0/0", Default4( 0.3, 0.3, 0.3, 1.0 ) );
+Texture2D g_tGloss2 < Channel( RGBA, Box( Gloss2 ), Linear ); OutputFormat( DXT5 ); SrgbRead( false ); >;
+
+CreateInputTexture2D( Specular2, Srgb, 8, "None", "_spc2", ",0/,0/0", Default4( 0.04, 0.04, 0.04, 1.0 ) );
+Texture2D g_tSpecular2 < Channel( RGBA, Box( Specular2 ), Srgb ); OutputFormat( DXT5 ); SrgbRead( true ); >;
 
 // Baked sky lightmap (rBSP lump 0x62): colour with an RGBM-style scale in alpha, and a world-space dominant
 // direction whose length is its strength. Decoded as the game's world shaders do.
@@ -248,6 +266,10 @@ float4 g_vR2AlphaEdgeFade < Default4( 0.0, 1.0, 1.0, 0.0 ); >;     // exponent, 
 float3 g_vR2AlphaDistanceFade < Default3( 0.0, 1.0, 0.0 ); >;      // scale, bias, enabled
 float4 g_vR2UvRotScale < Default4( 1.0, 0.0, 0.0, 1.0 ); >;        // c_uv1RotScaleX, c_uv1RotScaleY
 float3 g_vR2UvTranslate < Default3( 0.0, 0.0, 0.0 ); >;            // c_uv1Translate, 1 when it's a scroll rate
+float g_flR2Layered < Default( 0.0 ); >;
+float g_flR2LayeredOpacity < Default( 0.0 ); >;
+float g_flR2LayerBlendRamp < Default( 0.0 ); >;
+float g_flR2VertexTint < Default( 0.0 ); >;
 
 [shader( "pixel" )] float4 MainPs( PixelInput i ) : SV_Target0
 {
@@ -259,13 +281,44 @@ float3 g_vR2UvTranslate < Default3( 0.0, 0.0, 0.0 ); >;            // c_uv1Trans
 	float2 uv = float2( dot( meshUv, g_vR2UvRotScale.xy ), dot( meshUv, g_vR2UvRotScale.zw ) )
 		+ g_vR2UvTranslate.xy * ( g_vR2UvTranslate.z > 0.5 ? g_flTime : 1.0 );
 	float4 color = Tex2DS( g_tColor, g_sSampler, uv );
-	color.rgb *= g_vR2AlbedoTint.rgb;
 	float2 xy = Tex2DS( g_tNormal, g_sSampler, uv ).rg * 2.0 - 1.0;
 	float gloss = Tex2DS( g_tGloss, g_sSampler, uv ).r;
 	float3 specular = Tex2DS( g_tSpecular, g_sSampler, uv ).rgb;
+
+	// World meshes populate COLOR0 from rBSP vertex colors; props using SkinnedVertex lack COLOR0.
+	#if S_LIGHTMAP
+		float4 vertexColor = i.vR2VertexColor;
+	#else
+		float4 vertexColor = float4( 1.0, 1.0, 1.0, 0.0 );
+	#endif
+
+	// Two-layer surface blending (Lyr) and layered opacity reveal (Lyrtrans): sharpen vertex.a through the height mask.
+	float layerWeight = 0.0;
+	if ( g_flR2Layered > 0.5 || g_flR2LayeredOpacity > 0.5 )
+	{
+		float layerMask = Tex2DS( g_tLayerBlend, g_sSampler, uv ).r;
+		layerWeight = saturate( ( g_flR2LayerBlendRamp + 1.0 ) * vertexColor.a + g_flR2LayerBlendRamp * ( layerMask - 1.0 ) );
+	}
+	if ( g_flR2Layered > 0.5 )
+	{
+		float3 color2 = Tex2DS( g_tColor2, g_sSampler, uv ).rgb;
+		float2 xy2 = Tex2DS( g_tNormal2, g_sSampler, uv ).rg * 2.0 - 1.0;
+		float gloss2 = Tex2DS( g_tGloss2, g_sSampler, uv ).r;
+		float3 specular2 = Tex2DS( g_tSpecular2, g_sSampler, uv ).rgb;
+		color.rgb = lerp( color.rgb, color2, layerWeight );
+		xy = lerp( xy, xy2, layerWeight );
+		gloss = lerp( gloss, gloss2, layerWeight );
+		specular = lerp( specular, specular2, layerWeight );
+	}
+	color.rgb *= g_vR2AlbedoTint.rgb;
+	if ( g_flR2VertexTint > 0.5 )
+		color.rgb *= SrgbGammaToLinear( vertexColor.rgb );
+
 	float occlusion = Tex2DS( g_tOcclusion, g_sSampler, uv ).r * Tex2DS( g_tCavity, g_sSampler, uv ).r;
 	float3 emissive = Tex2DS( g_tEmissive, g_sSampler, meshUv ).rgb * g_vR2EmissiveTint.rgb;
 	float opacity = ( g_flUseColorAlpha > 0.5 ? color.a : 1.0 ) * Tex2DS( g_tOpacity, g_sSampler, uv ).r * g_vR2AlbedoTint.a;
+	if ( g_flR2LayeredOpacity > 0.5 )
+		opacity *= 1.0 - layerWeight;
 
 	// The uber shaders' alpha fades: by how edge-on the surface is seen, and by distance from the camera.
 	float3 positionWs = i.vPositionWithOffsetWs.xyz;

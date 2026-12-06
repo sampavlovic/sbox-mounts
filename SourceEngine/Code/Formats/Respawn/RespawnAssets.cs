@@ -330,6 +330,11 @@ internal sealed partial class RespawnAssets
 		material.Set( "g_tGloss", SolidTexture( gloss ) );
 		material.Set( "g_tSpecular", SolidTexture( 0.04f ) );
 		material.Set( "g_tEmissive", Texture.Black );
+		material.Set( "g_tLayerBlend", Texture.Black );
+		material.Set( "g_tColor2", Texture.White );
+		material.Set( "g_tNormal2", FlatNormal );
+		material.Set( "g_tGloss2", SolidTexture( gloss ) );
+		material.Set( "g_tSpecular2", SolidTexture( 0.04f ) );
 		foreach ( var attribute in new[] { "g_tOcclusion", "g_tCavity", "g_tOpacity" } )
 			material.Set( attribute, Texture.White );
 		return material;
@@ -350,65 +355,96 @@ internal sealed partial class RespawnAssets
 			GetMaterialTextures( guid );
 	}
 
-	public IReadOnlyList<(ulong Guid, string Name)> GetMaterialTextures( ulong guid )
+	public IReadOnlyList<(ulong Guid, string Name)> GetMaterialTextures( ulong guid ) =>
+		GetMaterialTextureSlots( guid ).Select( t => (t.Guid, t.Name) ).ToList();
+
+	private const int LayerBlendSlot = 22;
+	private const int Albedo2Slot = 23;
+	private const int Normal2Slot = 24;
+	private const int Gloss2Slot = 25;
+	private const int Specular2Slot = 26;
+
+	private List<(int HandleIndex, ulong Guid, string Name)> GetMaterialTextureSlots( ulong guid )
 	{
-		var result = new List<(ulong, string)>();
-		foreach ( var texture in Extract( _assets[guid].Pak ).MaterialTextures.GetValueOrDefault( guid ) ?? [] )
+		var result = new List<(int, ulong, string)>();
+		var handles = Extract( _assets[guid].Pak ).MaterialTextures.GetValueOrDefault( guid ) ?? [];
+		for ( var handleIndex = 0; handleIndex < handles.Length; handleIndex++ )
 		{
+			var texture = handles[handleIndex];
 			if ( texture != 0 && _assets.TryGetValue( texture, out var entry ) && entry.Asset.Type == Txtr
 				&& Extract( entry.Pak ).Textures.TryGetValue( texture, out var data ) )
-				result.Add( (texture, data.Name) );
+				result.Add( (handleIndex, texture, data.Name) );
 		}
 		return result;
 	}
 
 	private static readonly (string Suffix, string Attribute)[] Slots =
 	[
-		("_col", "g_tColor"), ("_nml", "g_tNormal"), ("_gls", "g_tGloss"), ("_spc", "g_tSpecular"),
+		("_col", "g_tColor"), ("_nml", "g_tNormal"), ("_gls", "g_tGloss"), ("_exp", "g_tGloss"), ("_spc", "g_tSpecular"),
 		("_ao", "g_tOcclusion"), ("_cav", "g_tCavity"), ("_ilm", "g_tEmissive"), ("_opa", "g_tOpacity"),
 	];
+
+	private static HashSet<string> ParseShaderFeatures( string name ) =>
+		name is null ? [] : Regex.Matches( name.Split( '_' )[0], "[A-Z][a-z0-9]*" ).Select( m => m.Value ).ToHashSet();
 
 	private Material CreateMaterial( ulong guid, string resourceName )
 	{
 		var material = Material.Create( resourceName, "shaders/source1/r2_model.shader", anonymous: false );
+		var shaderSetName = GetShaderSetName( guid );
+		var features = ParseShaderFeatures( shaderSetName );
 		var bound = new HashSet<string>();
-		var textures = GetMaterialTextures( guid );
-		foreach ( var (index, (texture, textureName)) in textures.Index() )
+		var textures = GetMaterialTextureSlots( guid );
+		var isLayered = features.Contains( "Lyr" );
+		var isLayeredOpacity = features.Contains( "Lyrtrans" );
+		foreach ( var (index, (handleIndex, texture, textureName)) in textures.Index() )
 		{
-			var slot = Slots.FirstOrDefault( s => textureName.EndsWith( s.Suffix, StringComparison.OrdinalIgnoreCase ) );
+			string attribute = null;
+			if ( handleIndex == LayerBlendSlot && (isLayered || isLayeredOpacity) )
+				attribute = "g_tLayerBlend";
+			else if ( isLayered && handleIndex == Albedo2Slot )
+				attribute = "g_tColor2";
+			else if ( isLayered && handleIndex == Normal2Slot )
+				attribute = "g_tNormal2";
+			else if ( isLayered && handleIndex == Gloss2Slot )
+				attribute = "g_tGloss2";
+			else if ( isLayered && handleIndex == Specular2Slot )
+				attribute = "g_tSpecular2";
+			else if ( Slots.FirstOrDefault( s => textureName.EndsWith( s.Suffix, StringComparison.OrdinalIgnoreCase ) ).Attribute is { } matched )
+				attribute = matched;
 			// The first handle is the albedo even when its name lacks "_col" (e.g. foliage "..._mip0").
-			if ( slot.Attribute is null && index == 0 && !textures.Any( t => t.Name.EndsWith( "_col", StringComparison.OrdinalIgnoreCase ) ) )
-				slot = Slots[0];
-			if ( slot.Attribute is null || !bound.Add( slot.Attribute ) )
+			else if ( index == 0 && !textures.Any( t => t.Name.EndsWith( "_col", StringComparison.OrdinalIgnoreCase ) ) )
+				attribute = "g_tColor";
+			if ( attribute is null || !bound.Add( attribute ) )
 				continue;
 			if ( LoadTexture( texture ) is { } loaded )
-				material.Set( slot.Attribute, loaded );
+				material.Set( attribute, loaded );
 		}
-		if ( !bound.Contains( "g_tNormal" ) )
-			material.Set( "g_tNormal", FlatNormal );
-		foreach ( var (attribute, value) in new[] { ("g_tGloss", 0.3f), ("g_tSpecular", 0.04f), ("g_tEmissive", 0f) } )
+		foreach ( var attribute in new[] { "g_tNormal", "g_tNormal2" } )
+			if ( !bound.Contains( attribute ) )
+				material.Set( attribute, FlatNormal );
+		foreach ( var (attribute, value) in new[] { ("g_tGloss", 0.3f), ("g_tGloss2", 0.3f), ("g_tSpecular", 0.04f), ("g_tSpecular2", 0.04f),
+			("g_tEmissive", 0f), ("g_tLayerBlend", 0f) } )
 			if ( !bound.Contains( attribute ) )
 				material.Set( attribute, value == 0 ? Texture.Black : SolidTexture( value ) );
-		foreach ( var attribute in new[] { "g_tColor", "g_tOcclusion", "g_tCavity", "g_tOpacity" } )
+		foreach ( var attribute in new[] { "g_tColor", "g_tColor2", "g_tOcclusion", "g_tCavity", "g_tOpacity" } )
 			if ( !bound.Contains( attribute ) )
 				material.Set( attribute, Texture.White );
 		ApplyRenderState( material, guid, bound.Contains( "g_tOpacity" ) );
-		ApplyShaderFeatures( material, guid );
+		ApplyShaderFeatures( material, guid, shaderSetName, features, bound );
 		return material;
 	}
 
 	/// <summary>
 	/// What the material's shader set does with its CBufUberStatic (see r2_model.shader), going by the feature names Respawn
 	/// builds shader set names from: Unlit, Adf (alpha distance fade), Aef (alpha edge fade), Emit, Opam (opacity multiply),
-	/// Cut (alpha test) and Uv1... (a UV transform, "a" when its translation scrolls with time).
+	/// Cut (alpha test), Lyr / Lyrtrans (vertex-alpha + blend mask), Vcolt (vertex colour tint), and Uv1... (a UV transform,
+	/// "a" when its translation scrolls with time).
 	/// </summary>
-	private void ApplyShaderFeatures( Material material, ulong guid )
+	private void ApplyShaderFeatures( Material material, ulong guid, string name, HashSet<string> features, HashSet<string> bound )
 	{
-		var name = GetShaderSetName( guid );
 		var constants = GetMaterialConstants( guid );
 		if ( name is null || constants is null )
 			return;
-		var features = Regex.Matches( name.Split( '_' )[0], "[A-Z][a-z0-9]*" ).Select( m => m.Value ).ToHashSet();
 		float F( int offset ) => BinaryPrimitives.ReadSingleLittleEndian( constants.AsSpan( offset ) );
 		material.Set( "g_vR2AlbedoTint", new Vector4( F( 96 ), F( 100 ), F( 104 ), F( 108 ) ) );
 		if ( features.Contains( "Unlit" ) && features.Contains( "Adf" ) )
@@ -428,6 +464,18 @@ internal sealed partial class RespawnAssets
 			material.Set( "g_flUseColorAlpha", 1f );
 		if ( features.Contains( "Cut" ) && F( 152 ) is > 0 and <= 1 )
 			material.Set( "g_flR2AlphaReference", F( 152 ) );
+		if ( features.Contains( "Lyr" ) && bound.Contains( "g_tColor2" ) )
+		{
+			material.Set( "g_flR2Layered", 1f );
+			material.Set( "g_flR2LayerBlendRamp", MathF.Max( F( 92 ), 0f ) );
+		}
+		if ( features.Contains( "Lyrtrans" ) && bound.Contains( "g_tLayerBlend" ) )
+		{
+			material.Set( "g_flR2LayeredOpacity", 1f );
+			material.Set( "g_flR2LayerBlendRamp", MathF.Max( F( 92 ), 0f ) );
+		}
+		if ( features.Contains( "Vcolt" ) )
+			material.Set( "g_flR2VertexTint", 1f );
 		if ( features.FirstOrDefault( f => f.StartsWith( "Uv1" ) ) is { } uv )
 		{
 			material.Set( "g_vR2UvRotScale", new Vector4( F( 0 ), F( 4 ), F( 8 ), F( 12 ) ) );

@@ -473,11 +473,13 @@ internal sealed partial class RespawnMapLoader( string path, bool skybox = false
 						var position = positions[BinaryPrimitives.ReadInt32LittleEndian( record )];
 						var normal = normals[BinaryPrimitives.ReadInt32LittleEndian( record[4..] )];
 						var uv = RespawnBsp.ReadVector2( record[8..] );
+						var vertexColor = new Color32( record[16], record[17], record[18], record[19] );
 						var lightmapUv = lit ? RespawnBsp.ReadVector2( record[20..] ) : Vector2.Zero;
 						mapped = group.Vertices.Count;
 						group.Map.Add( vertexKey, mapped );
 						group.Vertices.Add( new Vertex( position, normal, Vector3.Zero, new Vector4( uv.x, uv.y, 0, 0 ) )
 						{
+							Color = vertexColor,
 							TexCoord1 = new Vector4( lightmapUv.x, lightmapUv.y, 0, 0 )
 						} );
 					}
