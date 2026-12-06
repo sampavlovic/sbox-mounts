@@ -330,7 +330,7 @@ internal sealed partial class RespawnAssets
 		material.Set( "g_tGloss", SolidTexture( gloss ) );
 		material.Set( "g_tSpecular", SolidTexture( 0.04f ) );
 		material.Set( "g_tEmissive", Texture.Black );
-		foreach ( var attribute in new[] { "g_tOcclusion", "g_tCavity", "g_tOpacity" } )
+		foreach ( var attribute in new[] { "g_tOcclusion", "g_tCavity", "g_tOpacity", "g_tEmissiveMultiply" } )
 			material.Set( attribute, Texture.White );
 		return material;
 	} );
@@ -350,16 +350,29 @@ internal sealed partial class RespawnAssets
 			GetMaterialTextures( guid );
 	}
 
-	public IReadOnlyList<(ulong Guid, string Name)> GetMaterialTextures( ulong guid )
+	public IReadOnlyList<(ulong Guid, string Name)> GetMaterialTextures( ulong guid ) =>
+		GetMaterialTextureSlots( guid ).Textures.Select( t => (t.Guid, t.Name) ).ToList();
+
+	private const int EmissiveSlot = 4;
+	private const int EmissiveMultiplySlot = 17;
+	private static readonly Regex UvChannelPattern = new( @"UV[1-4](?<channels>[0-3]+)(?=Samp|_)", RegexOptions.CultureInvariant );
+
+	private (List<int> RawHandles, List<(int HandleIndex, ulong Guid, string Name)> Textures) GetMaterialTextureSlots( ulong guid )
 	{
-		var result = new List<(ulong, string)>();
-		foreach ( var texture in Extract( _assets[guid].Pak ).MaterialTextures.GetValueOrDefault( guid ) ?? [] )
+		var rawHandles = new List<int>();
+		var textures = new List<(int HandleIndex, ulong Guid, string Name)>();
+		var handles = Extract( _assets[guid].Pak ).MaterialTextures.GetValueOrDefault( guid ) ?? [];
+		for ( var handleIndex = 0; handleIndex < handles.Length; handleIndex++ )
 		{
-			if ( texture != 0 && _assets.TryGetValue( texture, out var entry ) && entry.Asset.Type == Txtr
+			var texture = handles[handleIndex];
+			if ( texture == 0 )
+				continue;
+			rawHandles.Add( handleIndex );
+			if ( _assets.TryGetValue( texture, out var entry ) && entry.Asset.Type == Txtr
 				&& Extract( entry.Pak ).Textures.TryGetValue( texture, out var data ) )
-				result.Add( (texture, data.Name) );
+				textures.Add( (handleIndex, texture, data.Name) );
 		}
-		return result;
+		return (rawHandles, textures);
 	}
 
 	private static readonly (string Suffix, string Attribute)[] Slots =
@@ -368,47 +381,61 @@ internal sealed partial class RespawnAssets
 		("_ao", "g_tOcclusion"), ("_cav", "g_tCavity"), ("_ilm", "g_tEmissive"), ("_opa", "g_tOpacity"),
 	];
 
+	private static HashSet<string> ParseShaderFeatures( string name ) =>
+		name is null ? [] : Regex.Matches( name.Split( '_' )[0], "[A-Z][a-z0-9]*" ).Select( m => m.Value ).ToHashSet();
+
 	private Material CreateMaterial( ulong guid, string resourceName )
 	{
 		var material = Material.Create( resourceName, "shaders/source1/r2_model.shader", anonymous: false );
-		var bound = new HashSet<string>();
-		var textures = GetMaterialTextures( guid );
-		foreach ( var (index, (texture, textureName)) in textures.Index() )
+		var shaderSetName = GetShaderSetName( guid );
+		var features = ParseShaderFeatures( shaderSetName );
+		var boundSlots = new Dictionary<string, int>();
+		var (rawHandles, textures) = GetMaterialTextureSlots( guid );
+		var hasEmul = features.Contains( "Emul" );
+		var hasEmit = features.Contains( "Emit" );
+		foreach ( var (index, (handleIndex, texture, textureName)) in textures.Index() )
 		{
-			var slot = Slots.FirstOrDefault( s => textureName.EndsWith( s.Suffix, StringComparison.OrdinalIgnoreCase ) );
+			string attribute = null;
+			if ( handleIndex == EmissiveMultiplySlot && hasEmul )
+				attribute = "g_tEmissiveMultiply";
+			else if ( Slots.FirstOrDefault( s => textureName.EndsWith( s.Suffix, StringComparison.OrdinalIgnoreCase ) ).Attribute is { } matched )
+				attribute = matched;
+			else if ( handleIndex == EmissiveSlot && hasEmit && !textures.Any( t => t.Name.EndsWith( "_ilm", StringComparison.OrdinalIgnoreCase ) ) )
+				attribute = "g_tEmissive";
 			// The first handle is the albedo even when its name lacks "_col" (e.g. foliage "..._mip0").
-			if ( slot.Attribute is null && index == 0 && !textures.Any( t => t.Name.EndsWith( "_col", StringComparison.OrdinalIgnoreCase ) ) )
-				slot = Slots[0];
-			if ( slot.Attribute is null || !bound.Add( slot.Attribute ) )
+			else if ( index == 0 && !textures.Any( t => t.Name.EndsWith( "_col", StringComparison.OrdinalIgnoreCase ) ) )
+				attribute = "g_tColor";
+			if ( attribute is null || !boundSlots.TryAdd( attribute, handleIndex ) )
 				continue;
 			if ( LoadTexture( texture ) is { } loaded )
-				material.Set( slot.Attribute, loaded );
+				material.Set( attribute, loaded );
 		}
-		if ( !bound.Contains( "g_tNormal" ) )
+		if ( !boundSlots.ContainsKey( "g_tNormal" ) )
 			material.Set( "g_tNormal", FlatNormal );
 		foreach ( var (attribute, value) in new[] { ("g_tGloss", 0.3f), ("g_tSpecular", 0.04f), ("g_tEmissive", 0f) } )
-			if ( !bound.Contains( attribute ) )
+			if ( !boundSlots.ContainsKey( attribute ) )
 				material.Set( attribute, value == 0 ? Texture.Black : SolidTexture( value ) );
-		foreach ( var attribute in new[] { "g_tColor", "g_tOcclusion", "g_tCavity", "g_tOpacity" } )
-			if ( !bound.Contains( attribute ) )
+		foreach ( var attribute in new[] { "g_tColor", "g_tOcclusion", "g_tCavity", "g_tOpacity", "g_tEmissiveMultiply" } )
+			if ( !boundSlots.ContainsKey( attribute ) )
 				material.Set( attribute, Texture.White );
-		ApplyRenderState( material, guid, bound.Contains( "g_tOpacity" ) );
-		ApplyShaderFeatures( material, guid );
+		if ( boundSlots.ContainsKey( "g_tEmissiveMultiply" ) )
+			material.Set( "g_flR2EmissiveMultiply", 1f );
+		ApplyRenderState( material, guid, boundSlots.ContainsKey( "g_tOpacity" ) );
+		ApplyShaderFeatures( material, guid, shaderSetName, features, rawHandles, boundSlots );
 		return material;
 	}
 
 	/// <summary>
 	/// What the material's shader set does with its CBufUberStatic (see r2_model.shader), going by the feature names Respawn
-	/// builds shader set names from: Unlit, Adf (alpha distance fade), Aef (alpha edge fade), Emit, Opam (opacity multiply),
-	/// Cut (alpha test) and Uv1... (a UV transform, "a" when its translation scrolls with time).
+	/// builds shader set names from: Unlit, Adf (alpha distance fade), Aef (alpha edge fade), Emit, Emul (emissive multiply),
+	/// Opam (opacity multiply), Cut (alpha test), Uv1..3... (UV transforms, "a" when translation scrolls with time), and
+	/// UV&lt;n&gt;&lt;digits&gt; (per-texture UV channel selectors in register order, with Emul's t17 immediately after t4).
 	/// </summary>
-	private void ApplyShaderFeatures( Material material, ulong guid )
+	private void ApplyShaderFeatures( Material material, ulong guid, string name, HashSet<string> features, List<int> rawHandles, Dictionary<string, int> boundSlots )
 	{
-		var name = GetShaderSetName( guid );
 		var constants = GetMaterialConstants( guid );
 		if ( name is null || constants is null )
 			return;
-		var features = Regex.Matches( name.Split( '_' )[0], "[A-Z][a-z0-9]*" ).Select( m => m.Value ).ToHashSet();
 		float F( int offset ) => BinaryPrimitives.ReadSingleLittleEndian( constants.AsSpan( offset ) );
 		material.Set( "g_vR2AlbedoTint", new Vector4( F( 96 ), F( 100 ), F( 104 ), F( 108 ) ) );
 		if ( features.Contains( "Unlit" ) && features.Contains( "Adf" ) )
@@ -428,11 +455,47 @@ internal sealed partial class RespawnAssets
 			material.Set( "g_flUseColorAlpha", 1f );
 		if ( features.Contains( "Cut" ) && F( 152 ) is > 0 and <= 1 )
 			material.Set( "g_flR2AlphaReference", F( 152 ) );
-		if ( features.FirstOrDefault( f => f.StartsWith( "Uv1" ) ) is { } uv )
+
+		ApplyUvTransform( "Uv1", 0, "g_vR2UvRotScale", "g_vR2UvTranslate" );
+		ApplyUvTransform( "Uv2", 24, "g_vR2Uv2RotScale", "g_vR2Uv2Translate" );
+		ApplyUvTransform( "Uv3", 48, "g_vR2Uv3RotScale", "g_vR2Uv3Translate" );
+		ApplyUvChannels( material, name, rawHandles, boundSlots );
+
+		void ApplyUvTransform( string prefix, int offset, string rotScaleAttr, string translateAttr )
 		{
-			material.Set( "g_vR2UvRotScale", new Vector4( F( 0 ), F( 4 ), F( 8 ), F( 12 ) ) );
-			material.Set( "g_vR2UvTranslate", new Vector3( F( 16 ), F( 20 ), uv.Contains( 'a' ) ? 1 : 0 ) );
+			if ( !features.Any( f => f.StartsWith( prefix ) ) )
+				return;
+			var animated = features.Any( f => f.StartsWith( prefix ) && f.Contains( 'a' ) );
+			material.Set( rotScaleAttr, new Vector4( F( offset ), F( offset + 4 ), F( offset + 8 ), F( offset + 12 ) ) );
+			material.Set( translateAttr, new Vector3( F( offset + 16 ), F( offset + 20 ), animated ? 1 : 0 ) );
 		}
+	}
+
+	private static void ApplyUvChannels( Material material, string shaderSetName, List<int> rawHandles, Dictionary<string, int> boundSlots )
+	{
+		var match = UvChannelPattern.Match( shaderSetName );
+		if ( !match.Success )
+			return;
+		var channels = match.Groups["channels"].Value;
+		if ( channels.Length != rawHandles.Count )
+			return;
+
+		// Emul (t17) sits immediately after _ilm (t4) in the shader set's UV selector order.
+		static int ChannelOrder( int handleIndex ) => handleIndex == EmissiveMultiplySlot ? 9 : handleIndex * 2;
+		float ChannelOf( string attribute )
+		{
+			if ( !boundSlots.TryGetValue( attribute, out var handleIndex ) )
+				return -1f;
+			var order = ChannelOrder( handleIndex );
+			var slotOrderIndex = rawHandles.Count( candidate => ChannelOrder( candidate ) < order );
+			return slotOrderIndex < channels.Length ? channels[slotOrderIndex] - '0' : -1f;
+		}
+
+		material.Set( "g_vR2SurfaceUvChannels", new Vector4(
+			ChannelOf( "g_tColor" ), ChannelOf( "g_tNormal" ), ChannelOf( "g_tGloss" ), ChannelOf( "g_tSpecular" ) ) );
+		material.Set( "g_vR2AuxUvChannels", new Vector4(
+			ChannelOf( "g_tOcclusion" ), ChannelOf( "g_tCavity" ), ChannelOf( "g_tEmissive" ), ChannelOf( "g_tOpacity" ) ) );
+		material.Set( "g_flR2EmissiveMultiplyUvChannel", ChannelOf( "g_tEmissiveMultiply" ) );
 	}
 
 	/// <summary>
